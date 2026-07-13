@@ -17,7 +17,10 @@
 		"prepare": "svelte-kit sync 2>/dev/null || echo ''",
 		"check": "svelte-kit sync 2>/dev/null; zvelte-check --tsconfig ./tsconfig.json",
 		"test": "bun test",
-		"lint": "biome check ."
+		"lint": "biome check .",
+		"probe:schema": "bun scripts/probe-output-schema.ts",
+		"smoke:e2e": "bun scripts/e2e-smoke.ts",
+		"smoke:sandbox": "docker compose run --rm --no-deps --entrypoint /opt/claude-defaults/sandbox-smoke.sh deepwiki"
 	},
 	"comments": {
 		"@typescript/native-preview": "zvelte-check shells out to the tsgo binary this package provides — do not remove"

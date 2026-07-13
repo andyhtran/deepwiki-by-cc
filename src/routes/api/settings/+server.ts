@@ -1,5 +1,5 @@
 import { json } from "@sveltejs/kit";
-import { isGenerationModel } from "$lib/server/config.js";
+import { isGenerationModel, isSourceFilesPosition } from "$lib/server/config.js";
 import { setSetting } from "$lib/server/db/settings.js";
 import type { RequestHandler } from "./$types.js";
 
@@ -26,6 +26,13 @@ export const PUT: RequestHandler = async ({ request }) => {
 			setSetting("showRepoOwner", value ? "true" : "false");
 		} else if (value === "true" || value === "false") {
 			setSetting("showRepoOwner", value);
+		}
+	}
+
+	if ("sourceFilesPosition" in body) {
+		const value = body.sourceFilesPosition;
+		if (isSourceFilesPosition(value)) {
+			setSetting("sourceFilesPosition", value);
 		}
 	}
 

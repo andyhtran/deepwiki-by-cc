@@ -1,6 +1,9 @@
 import { findTopLevelMermaidFences } from "$lib/markdown-fences.js";
+import { sanitizeMermaid } from "$lib/mermaid-sanitize.js";
 
-const MAX_DIAGRAMS_PER_PAGE = 2;
+// Prompt budget is 1-2 per page (up to 4 on architecture pages); this hard
+// cap only bounds runaway output, so it sits above the prompted maximum.
+const MAX_DIAGRAMS_PER_PAGE = 5;
 
 // Re-exported so policy consumers (evals) get the scanner and the validators
 // from one module. The implementation lives in $lib/markdown-fences.ts because
@@ -35,16 +38,11 @@ export function isValidMermaidSyntax(diagram: string): boolean {
 	);
 }
 
-export function extractMermaidDiagrams(content: string): string[] {
-	return findTopLevelMermaidFences(content)
-		.map((b) => b.code)
-		.filter(isValidMermaidSyntax);
-}
-
 interface MermaidBlock {
 	start: number;
 	end: number;
 	code: string;
+	sanitizedCode: string;
 	signature: string;
 }
 
@@ -70,10 +68,14 @@ export function normalizeMermaidSignature(code: string): string {
 }
 
 function findMermaidBlocks(content: string): MermaidBlock[] {
-	return findTopLevelMermaidFences(content).map((b) => ({
-		...b,
-		signature: normalizeMermaidSignature(b.code),
-	}));
+	return findTopLevelMermaidFences(content).map((b) => {
+		const sanitizedCode = sanitizeMermaid(b.code);
+		return {
+			...b,
+			sanitizedCode,
+			signature: normalizeMermaidSignature(sanitizedCode),
+		};
+	});
 }
 
 export function enforceDiagramPolicy(
@@ -87,15 +89,15 @@ export function enforceDiagramPolicy(
 
 	const seenSignatures = new Set<string>();
 	const keepBlocks: MermaidBlock[] = [];
-	const removeBlocks: MermaidBlock[] = [];
 
 	for (const block of blocks) {
+		if (!isValidMermaidSyntax(block.sanitizedCode)) {
+			continue;
+		}
 		if (seenSignatures.has(block.signature)) {
-			removeBlocks.push(block);
 			continue;
 		}
 		if (keepBlocks.length >= maxDiagrams) {
-			removeBlocks.push(block);
 			continue;
 		}
 		seenSignatures.add(block.signature);
@@ -103,16 +105,24 @@ export function enforceDiagramPolicy(
 	}
 
 	let newContent = content;
-	// Remove highest-offset blocks first so earlier offsets stay valid.
-	const sortedRemovals = [...removeBlocks].sort((a, b) => b.start - a.start);
-	for (const block of sortedRemovals) {
+	const keepSet = new Set(keepBlocks);
+	// Rewrite highest-offset blocks first so earlier offsets stay valid.
+	const sortedBlocks = [...blocks].sort((a, b) => b.start - a.start);
+	for (const block of sortedBlocks) {
+		let replacement = "";
+		if (keepSet.has(block)) {
+			replacement = `\`\`\`mermaid\n${block.sanitizedCode}\n\`\`\``;
+		} else if (!isValidMermaidSyntax(block.sanitizedCode)) {
+			replacement = `\`\`\`text\n${block.code}\n\`\`\``;
+		}
+
 		let cutEnd = block.end;
-		if (newContent[cutEnd] === "\n") cutEnd++;
-		newContent = newContent.slice(0, block.start) + newContent.slice(cutEnd);
+		if (replacement === "" && newContent[cutEnd] === "\n") cutEnd++;
+		newContent = newContent.slice(0, block.start) + replacement + newContent.slice(cutEnd);
 	}
 
 	// keepBlocks already holds the surviving blocks in document order — no
 	// need to re-scan the rebuilt content.
-	const diagrams = keepBlocks.map((b) => b.code).filter(isValidMermaidSyntax);
+	const diagrams = keepBlocks.map((b) => b.sanitizedCode);
 	return { content: newContent, diagrams };
 }

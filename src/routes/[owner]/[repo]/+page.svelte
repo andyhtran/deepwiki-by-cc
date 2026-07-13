@@ -308,6 +308,7 @@ function formatTokens(n: number | null): string {
 			<WikiPage
 				page={getSelectedPage()}
 				sourceBaseUrl={data.wiki.source_type === 'github' ? `https://github.com/${data.owner}/${data.repo}/blob/${data.defaultBranch}/` : undefined}
+				sourceFilesPosition={data.display.sourceFilesPosition}
 				onHeadings={(h) => { headings = h; }}
 			/>
 		{/if}

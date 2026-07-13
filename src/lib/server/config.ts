@@ -57,6 +57,7 @@ export const config = {
 	maxFilesPerRepo: 10000,
 	parallelPageLimit: 2,
 	showRepoOwner: true,
+	sourceFilesPosition: "bottom" as SourceFilesPosition,
 } as const;
 
 export function isGenerationModel(modelId: string): modelId is GenerationModelId {
@@ -75,8 +76,15 @@ export function getGenerationModel(modelId: string): GenerationModelInfo | undef
 	return GENERATION_MODELS[modelId];
 }
 
+export type SourceFilesPosition = "top" | "bottom";
+
+export function isSourceFilesPosition(value: unknown): value is SourceFilesPosition {
+	return value === "top" || value === "bottom";
+}
+
 export interface EffectiveDisplayConfig {
 	showRepoOwner: boolean;
+	sourceFilesPosition: SourceFilesPosition;
 }
 
 function parseBooleanSetting(value: string | undefined, fallback: boolean): boolean {
@@ -90,8 +98,10 @@ function parseBooleanSetting(value: string | undefined, fallback: boolean): bool
 export function getEffectiveDisplayConfig(
 	settings: Record<string, string>,
 ): EffectiveDisplayConfig {
+	const position = settings.sourceFilesPosition?.trim().toLowerCase();
 	return {
 		showRepoOwner: parseBooleanSetting(settings.showRepoOwner, config.showRepoOwner),
+		sourceFilesPosition: isSourceFilesPosition(position) ? position : config.sourceFilesPosition,
 	};
 }
 

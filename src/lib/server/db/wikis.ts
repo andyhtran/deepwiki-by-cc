@@ -152,6 +152,34 @@ export function updateWiki(
 	db.prepare(`UPDATE wikis SET ${fields.join(", ")} WHERE id = ?`).run(...values);
 }
 
+/**
+ * Wikis stuck in 'generating' with no live job can never finish on their
+ * own — surface them as failed so the UI offers resume. Safe to run any
+ * time; the job guard keeps it from touching in-flight generations.
+ */
+export function failOrphanedGeneratingWikis(): number {
+	const db = getDb();
+	const result = db
+		.prepare(
+			`UPDATE wikis SET status = 'failed', updated_at = datetime('now')
+			 WHERE status = 'generating'
+			 AND id NOT IN (
+				SELECT wiki_id FROM jobs
+				WHERE status IN ('pending', 'processing') AND wiki_id IS NOT NULL
+			 )`,
+		)
+		.run();
+	return Number(result.changes);
+}
+
+/** Downgrade a wiki to failed after its job dies mid-generation (resumable). */
+export function failWikiIfGenerating(wikiId: number): void {
+	const db = getDb();
+	db.prepare(
+		"UPDATE wikis SET status = 'failed', updated_at = datetime('now') WHERE id = ? AND status = 'generating'",
+	).run(wikiId);
+}
+
 export function deleteWikiById(id: number): void {
 	const db = getDb();
 	db.prepare("DELETE FROM wikis WHERE id = ?").run(id);

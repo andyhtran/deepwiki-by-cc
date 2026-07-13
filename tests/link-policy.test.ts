@@ -135,4 +135,28 @@ describe("enforceLinkPolicy", () => {
 		// root-relative URLs, so the content is passed through unchanged.
 		expect(enforceLinkPolicy(input, { repoUrl: GH.repoUrl })).toBe(input);
 	});
+
+	test("preserves a line-range fragment through the rewrite", () => {
+		const input = "Sources: [foo.ts:10-42](/src/foo.ts#L10-L42)";
+		const out = enforceLinkPolicy(input, GH);
+		expect(out).toBe(
+			"Sources: [foo.ts:10-42](https://github.com/acme/widget/blob/main/src/foo.ts#L10-L42)",
+		);
+	});
+
+	test("pins file links to the commit SHA when provided", () => {
+		const sha = "cafe0123cafe0123cafe0123cafe0123cafe0123";
+		const out = enforceLinkPolicy("[foo.ts:7](/src/foo.ts#L7)", { ...GH, commitSha: sha });
+		expect(out).toBe(`[foo.ts:7](https://github.com/acme/widget/blob/${sha}/src/foo.ts#L7)`);
+	});
+
+	test("renders line-range citations as file:lines code when no GitHub URL exists", () => {
+		const out = enforceLinkPolicy("[foo](/src/foo.ts#L10-L42)", { repoFiles: REPO_FILES });
+		expect(out).toBe("`src/foo.ts:10-42`");
+	});
+
+	test("leaves wiki cross-links alone (path does not match a repo file)", () => {
+		const input = "See [Job Queue](/acme/widget/3.1-job-queue) for details.";
+		expect(enforceLinkPolicy(input, GH)).toBe(input);
+	});
 });

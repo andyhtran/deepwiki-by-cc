@@ -42,7 +42,16 @@ onMount(async () => {
 
 		const id = `mermaid-${Math.random().toString(36).slice(2, 9)}`;
 		const sanitized = sanitizeMermaid(code);
+		await mermaid.parse(sanitized);
 		const { svg } = await mermaid.render(id, sanitized);
+		// parse() above is authoritative for syntax; this only catches the rare
+		// case where render still emits its fallback error diagram. Detect that
+		// structurally via the error markup, not by scanning rendered text —
+		// a substring check false-flags valid labels that contain phrases like
+		// "Syntax error in text" or "Mermaid version".
+		if (/aria-roledescription="error"|class="error-icon"/.test(svg)) {
+			throw new Error("Mermaid returned an error SVG");
+		}
 		container.innerHTML = svg;
 		rendered = true;
 	} catch (err) {

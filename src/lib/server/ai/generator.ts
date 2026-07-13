@@ -1,17 +1,97 @@
 import type { WikiOutline, WikiOutlinePage } from "$lib/types.js";
+import { buildWikiPagePath, buildWikiPageSlugEntries } from "$lib/wiki-page-slugs.js";
 import { config, getGenerationModel } from "../config.js";
 import { log } from "../logger.js";
-import { buildOutlinePrompt } from "../prompts/outline.js";
+import {
+	buildOutlinePrompt,
+	getOutlineScaleLimits,
+	type OutlineScaleLimits,
+} from "../prompts/outline.js";
 import { buildPagePrompt } from "../prompts/page.js";
 import { buildUpdatePrompt, NO_CHANGES_SENTINEL } from "../prompts/update.js";
 import { enforceDiagramPolicy } from "./diagram-policy.js";
 import { enforceLinkPolicy } from "./link-policy.js";
+import {
+	AgentReportedFailureError,
+	assertGeneratedPageValid,
+	assertNoAgenticInfrastructureFailure,
+	extractReportedFailure,
+} from "./page-validation.js";
 import { invokeGenerationModel } from "./provider.js";
+
+const OUTLINE_DIAGRAM_TYPES = ["architecture", "flow", "class", "sequence"] as const;
+const OUTLINE_DIAGRAM_TYPE_SET: ReadonlySet<string> = new Set(OUTLINE_DIAGRAM_TYPES);
+
+export function buildOutlineSchema(limits: OutlineScaleLimits) {
+	return {
+		type: "object" as const,
+		properties: {
+			title: { type: "string" },
+			description: { type: "string" },
+			sections: {
+				type: "array",
+				minItems: 1,
+				maxItems: limits.maxSections,
+				items: {
+					type: "object",
+					properties: {
+						id: { type: "string" },
+						title: { type: "string" },
+						description: { type: "string" },
+						pages: {
+							type: "array",
+							minItems: 1,
+							maxItems: limits.maxPagesPerSection,
+							items: {
+								type: "object",
+								properties: {
+									id: { type: "string" },
+									title: { type: "string" },
+									description: { type: "string" },
+									filePaths: {
+										type: "array",
+										items: { type: "string" },
+									},
+									diagrams: {
+										type: "array",
+										items: {
+											type: "string",
+											enum: OUTLINE_DIAGRAM_TYPES,
+										},
+									},
+								},
+								// Strict structured-output providers reject schemas where a property is
+								// omitted from required. The prompt tells models to return [] when no
+								// diagram is useful, while runtime validation still tolerates older raw
+								// JSON outlines that omit this field.
+								required: ["id", "title", "description", "filePaths", "diagrams"],
+								additionalProperties: false,
+							},
+						},
+					},
+					required: ["id", "title", "description", "pages"],
+					additionalProperties: false,
+				},
+			},
+		},
+		required: ["title", "description", "sections"],
+		additionalProperties: false,
+	};
+}
+
+const DEFAULT_OUTLINE_LIMITS = getOutlineScaleLimits(Number.POSITIVE_INFINITY);
 
 const PAGE_SCHEMA = {
 	type: "object" as const,
-	properties: { content: { type: "string" } },
-	required: ["content"],
+	properties: {
+		content: { type: "string" },
+		// Structured escape hatch: a run that cannot read the checkout reports
+		// the reason here instead of writing refusal prose into content.
+		// Nullable + required: strict structured-output providers demand every
+		// property key appear in `required`; null means the run succeeded.
+		failure: { type: ["string", "null"] },
+	},
+	required: ["content", "failure"],
 };
 
 const UPDATE_SCHEMA = {
@@ -22,8 +102,10 @@ const UPDATE_SCHEMA = {
 		// CLI via --output-schema) demands every property key appear in `required`.
 		// When noChangesNeeded=true the model returns null here.
 		content: { type: ["string", "null"] },
+		// Structured escape hatch — see PAGE_SCHEMA.failure.
+		failure: { type: ["string", "null"] },
 	},
-	required: ["noChangesNeeded", "content"],
+	required: ["noChangesNeeded", "content", "failure"],
 };
 
 /**
@@ -140,11 +222,29 @@ export function extractJson(text: string): string {
 	return cleaned.trim();
 }
 
-export function buildOutlineSummary(outline: WikiOutline): string {
+/**
+ * Outline summary for page prompts: numbered entries carrying the wiki path
+ * each page renders at, so generated pages can cross-link sibling pages
+ * instead of duplicating their coverage. Numbering mirrors the viewer's
+ * derived decimal numbering (section.page from outline order).
+ */
+export function buildOutlineSummaryWithLinks(outline: WikiOutline, repoName: string): string {
+	const [owner, repo] = repoName.split("/");
+	const slugByPageId = new Map(
+		buildWikiPageSlugEntries(outline).map((entry) => [entry.pageId, entry.slug]),
+	);
 	return outline.sections
-		.map((s) => {
-			const pages = s.pages.map((p) => `  - ${p.title}: ${p.description}`).join("\n");
-			return `- **${s.title}**\n${pages}`;
+		.map((section, sectionIndex) => {
+			const pages = section.pages
+				.map((page, pageIndex) => {
+					const slug = slugByPageId.get(page.id);
+					const path =
+						owner && repo && slug ? buildWikiPagePath({ owner, repo, pageSlug: slug }) : null;
+					const number = `${sectionIndex + 1}.${pageIndex + 1}`;
+					return `  - ${number} ${page.title}: ${page.description}${path ? ` (path: ${path})` : ""}`;
+				})
+				.join("\n");
+			return `- **${sectionIndex + 1}. ${section.title}**\n${pages}`;
 		})
 		.join("\n");
 }
@@ -167,6 +267,63 @@ export interface GenerationUsage {
 	cachedTokens?: number;
 }
 
+/**
+ * Deterministically trim outline overshoot instead of failing the job. The
+ * schema's maxItems constrains Codex runs server-side, but Claude runs have
+ * no schema enforcement — a model that writes one extra page or section
+ * shouldn't cost an entire generation. Trailing entries are the ones beyond
+ * the requested scale, so dropping them degrades coverage, not correctness.
+ * Malformed outlines pass through untouched for validateOutline to report.
+ */
+export function clampOutlineToLimits(
+	outline: WikiOutline,
+	limits: OutlineScaleLimits,
+): WikiOutline {
+	if (!isRecord(outline) || !Array.isArray(outline.sections)) return outline;
+
+	let droppedPages = 0;
+	const droppedSections = Math.max(0, outline.sections.length - limits.maxSections);
+	const sections = outline.sections.slice(0, limits.maxSections).map((section) => {
+		if (!isRecord(section) || !Array.isArray(section.pages)) return section;
+		if (section.pages.length <= limits.maxPagesPerSection) return section;
+		droppedPages += section.pages.length - limits.maxPagesPerSection;
+		return { ...section, pages: section.pages.slice(0, limits.maxPagesPerSection) };
+	});
+
+	if (droppedSections === 0 && droppedPages === 0) return outline;
+	log.generator.warn(
+		{ droppedSections, droppedPages, ...limits },
+		"outline overshot scale limits; trimmed trailing entries",
+	);
+	return { ...outline, sections };
+}
+
+export function parseOutlineResponse(
+	result: {
+		text: string;
+		structuredOutput?: unknown;
+	},
+	limits: OutlineScaleLimits = DEFAULT_OUTLINE_LIMITS,
+): WikiOutline {
+	if (result.structuredOutput !== undefined) {
+		const outline = clampOutlineToLimits(result.structuredOutput as WikiOutline, limits);
+		validateOutline(outline, limits);
+		return outline;
+	}
+
+	const jsonStr = extractJson(result.text);
+
+	try {
+		const outline = clampOutlineToLimits(JSON.parse(jsonStr) as WikiOutline, limits);
+		validateOutline(outline, limits);
+		return outline;
+	} catch (error) {
+		throw new Error(
+			`Failed to parse outline JSON: ${error instanceof Error ? error.message : String(error)}\n\nRaw response:\n${result.text.slice(0, 500)}`,
+		);
+	}
+}
+
 export async function generateOutline(params: {
 	repoName: string;
 	fileTree: string;
@@ -174,17 +331,21 @@ export async function generateOutline(params: {
 	fileCount: number;
 	languages: string[];
 	modelId?: string;
+	signal?: AbortSignal;
 }): Promise<{ outline: WikiOutline; usage: GenerationUsage }> {
 	const modelId = params.modelId || config.generationModel;
 	log.generator.info({ repo: params.repoName, model: modelId }, "generating outline");
 	const prompt = buildOutlinePrompt(params);
+	const outlineLimits = getOutlineScaleLimits(params.fileCount);
 
 	const result = await invokeGenerationModel({
 		prompt,
 		systemPrompt:
 			"You are a JSON generator. Output ONLY valid JSON with no prose, no markdown fences, no explanation. Start your response with { and end with }.",
 		modelId,
+		jsonSchema: buildOutlineSchema(outlineLimits),
 		timeoutMs: 10 * 60 * 1000,
+		signal: params.signal,
 	});
 
 	const usage: GenerationUsage = {
@@ -195,36 +356,98 @@ export async function generateOutline(params: {
 		cachedTokens: result.cachedInputTokens,
 	};
 
-	const jsonStr = extractJson(result.text);
-
 	try {
-		const outline = JSON.parse(jsonStr) as WikiOutline;
-		validateOutline(outline);
-		return { outline, usage };
+		return { outline: parseOutlineResponse(result, outlineLimits), usage };
 	} catch (error) {
-		throw new Error(
-			`Failed to parse outline JSON: ${error instanceof Error ? error.message : String(error)}\n\nRaw response:\n${result.text.slice(0, 500)}`,
-		);
+		throw withUsage(error, usage);
 	}
 }
 
-export function validateOutline(outline: WikiOutline): void {
-	if (!outline.title) throw new Error("Outline missing title");
+function hasText(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+export function validateOutline(
+	outline: WikiOutline,
+	limits: OutlineScaleLimits = DEFAULT_OUTLINE_LIMITS,
+): void {
+	if (!isRecord(outline)) throw new Error("Invalid outline object");
+	if (!hasText(outline.title)) throw new Error("Outline missing title");
+	if (!hasText(outline.description)) throw new Error("Outline missing description");
 	if (!outline.sections || !Array.isArray(outline.sections)) {
 		throw new Error("Outline missing sections array");
 	}
+	if (outline.sections.length === 0) throw new Error("Outline has no sections");
+	if (outline.sections.length > limits.maxSections) {
+		throw new Error(
+			`Outline has too many sections (${outline.sections.length} > ${limits.maxSections})`,
+		);
+	}
+
+	const seenSectionIds = new Set<string>();
+	const seenPageIds = new Set<string>();
+	let totalPages = 0;
+
 	for (const section of outline.sections) {
-		if (!section.id || !section.title) {
+		if (!isRecord(section)) {
 			throw new Error(`Invalid section: ${JSON.stringify(section)}`);
 		}
+		if (!hasText(section.id) || !hasText(section.title) || !hasText(section.description)) {
+			throw new Error(`Invalid section: ${JSON.stringify(section)}`);
+		}
+		if (seenSectionIds.has(section.id)) {
+			throw new Error(`Duplicate section id: ${section.id}`);
+		}
+		seenSectionIds.add(section.id);
 		if (!section.pages || !Array.isArray(section.pages)) {
 			throw new Error(`Section ${section.id} missing pages array`);
 		}
+		if (section.pages.length === 0) {
+			throw new Error(`Section ${section.id} has no pages`);
+		}
+		if (section.pages.length > limits.maxPagesPerSection) {
+			throw new Error(
+				`Section ${section.id} has too many pages (${section.pages.length} > ${limits.maxPagesPerSection})`,
+			);
+		}
 		for (const page of section.pages) {
-			if (!page.id || !page.title) {
+			if (!isRecord(page)) {
 				throw new Error(`Invalid page in section ${section.id}: ${JSON.stringify(page)}`);
 			}
+			if (!hasText(page.id) || !hasText(page.title) || !hasText(page.description)) {
+				throw new Error(`Invalid page in section ${section.id}: ${JSON.stringify(page)}`);
+			}
+			// Page IDs must be globally unique: pages are keyed by page_id in the DB
+			// (createWikiPage's ON CONFLICT overwrites), so a collision silently drops
+			// a page while still passing the outline↔pages count check.
+			if (seenPageIds.has(page.id)) {
+				throw new Error(`Duplicate page id: ${page.id}`);
+			}
+			seenPageIds.add(page.id);
+			totalPages++;
+			if (!isStringArray(page.filePaths)) {
+				throw new Error(`Page ${page.id} missing filePaths string array`);
+			}
+			if (
+				page.diagrams !== undefined &&
+				(!isStringArray(page.diagrams) ||
+					page.diagrams.some((diagram) => !OUTLINE_DIAGRAM_TYPE_SET.has(diagram)))
+			) {
+				throw new Error(`Page ${page.id} has invalid diagrams array`);
+			}
 		}
+	}
+
+	if (totalPages > limits.maxTotalPages) {
+		throw new Error(`Outline has too many pages (${totalPages} > ${limits.maxTotalPages})`);
 	}
 }
 
@@ -243,6 +466,16 @@ function isCodexModel(modelId: string): boolean {
 	return getGenerationModel(modelId)?.provider === "codex-cli";
 }
 
+// Post-generation validation can throw after the model already spent tokens.
+// Attach that spend to the error so the retry layer can still account for a
+// failed attempt instead of silently dropping its cost.
+function withUsage<E>(error: E, usage: GenerationUsage): E {
+	if (error && typeof error === "object") {
+		(error as { usage?: GenerationUsage }).usage = usage;
+	}
+	return error;
+}
+
 export async function generatePage(params: {
 	repoName: string;
 	repoUrl?: string | null;
@@ -254,13 +487,24 @@ export async function generatePage(params: {
 	generationModel?: string;
 	/** Repo checkout the agent explores. */
 	clonePath: string;
+	/** Commit the checkout is at — pins citation links to a stable ref. */
+	commitSha?: string | null;
+	/** Job cancellation signal, forwarded to the CLI driver. */
+	signal?: AbortSignal;
 }): Promise<{ content: string; diagrams: string[]; usage: GenerationUsage }> {
 	const modelId = params.generationModel || config.generationModel;
 
 	log.generator.info({ page: params.page.title, model: modelId }, "generating page");
 
-	const outlineSummary = buildOutlineSummary(params.outline);
+	const outlineSummary = buildOutlineSummaryWithLinks(params.outline, params.repoName);
 	const isCodex = isCodexModel(modelId);
+	// The first page of a multi-page section is that section's overview (an
+	// outline invariant) — it owns the section's component map, so the prompt
+	// differs from child pages. Single-page sections get the child treatment:
+	// there are no siblings to defer detail to.
+	const section = params.outline.sections.find((s) => s.pages.some((p) => p.id === params.page.id));
+	const isSectionOverview =
+		!!section && section.pages.length > 1 && section.pages[0].id === params.page.id;
 	const prompt = buildPagePrompt({
 		repoName: params.repoName,
 		pageTitle: params.page.title,
@@ -269,6 +513,7 @@ export async function generatePage(params: {
 		seedFilePaths: params.page.filePaths || [],
 		suggestedDiagrams: params.page.diagrams || [],
 		outline: outlineSummary,
+		isSectionOverview,
 		outputMode: isCodex ? "final-message" : "schema",
 	});
 	const result = await invokeGenerationModel({
@@ -279,6 +524,7 @@ export async function generatePage(params: {
 		tools: AGENTIC_TOOLS,
 		maxBudgetUsd: AGENTIC_MAX_BUDGET_USD,
 		timeoutMs: AGENTIC_TIMEOUT_MS,
+		signal: params.signal,
 	});
 
 	const usage: GenerationUsage = {
@@ -289,16 +535,35 @@ export async function generatePage(params: {
 		cachedTokens: result.cachedInputTokens,
 	};
 
-	const so = result.structuredOutput as { content?: string } | undefined;
-	const rawContent = stripLeadingTitleHeading(so?.content ?? result.text, params.page.title);
-	const sanitized = sanitizeLeakyHeadings(rawContent);
-	const { content: diagramContent, diagrams } = enforceDiagramPolicy(sanitized);
-	const content = enforceLinkPolicy(diagramContent, {
-		repoUrl: params.repoUrl,
-		defaultBranch: params.defaultBranch,
-		repoFiles: params.repoFiles,
-	});
-	return { content, diagrams, usage };
+	try {
+		const so = result.structuredOutput as { content?: string; failure?: string | null } | undefined;
+		// The structured failure signal (schema field or sentinel line) is
+		// checked before any prose heuristics — it is the deterministic path.
+		const reportedFailure = so?.failure ?? extractReportedFailure(result.text);
+		if (reportedFailure) {
+			throw new AgentReportedFailureError(`page "${params.page.title}"`, reportedFailure);
+		}
+		const rawContent = stripLeadingTitleHeading(so?.content ?? result.text, params.page.title);
+		assertNoAgenticInfrastructureFailure(rawContent, `page "${params.page.title}"`);
+		const sanitized = sanitizeLeakyHeadings(rawContent);
+		const { content: diagramContent, diagrams } = enforceDiagramPolicy(sanitized);
+		const content = enforceLinkPolicy(diagramContent, {
+			repoUrl: params.repoUrl,
+			defaultBranch: params.defaultBranch,
+			commitSha: params.commitSha,
+			repoFiles: params.repoFiles,
+		});
+		assertGeneratedPageValid({
+			title: params.page.title,
+			content,
+			diagrams,
+			repoFiles: params.repoFiles,
+			sourceFilePaths: params.page.filePaths,
+		});
+		return { content, diagrams, usage };
+	} catch (error) {
+		throw withUsage(error, usage);
+	}
 }
 
 export async function generatePageUpdate(params: {
@@ -316,6 +581,10 @@ export async function generatePageUpdate(params: {
 	generationModel?: string;
 	/** Updated repo checkout the agent explores. */
 	clonePath: string;
+	/** Commit the checkout is at — pins citation links to a stable ref. */
+	commitSha?: string | null;
+	/** Job cancellation signal, forwarded to the CLI driver. */
+	signal?: AbortSignal;
 }): Promise<{ content: string | null; diagrams: string[]; usage: GenerationUsage }> {
 	const modelId = params.generationModel || config.generationModel;
 	log.generator.info({ page: params.pageTitle, model: modelId }, "updating page");
@@ -341,6 +610,7 @@ export async function generatePageUpdate(params: {
 		tools: AGENTIC_TOOLS,
 		maxBudgetUsd: AGENTIC_MAX_BUDGET_USD,
 		timeoutMs: AGENTIC_TIMEOUT_MS,
+		signal: params.signal,
 	});
 
 	const usage: GenerationUsage = {
@@ -351,24 +621,39 @@ export async function generatePageUpdate(params: {
 		cachedTokens: result.cachedInputTokens,
 	};
 
-	const so = result.structuredOutput as { noChangesNeeded?: boolean; content?: string } | undefined;
-	if (so?.noChangesNeeded) {
-		return { content: null, diagrams: [], usage };
+	try {
+		const so = result.structuredOutput as
+			| { noChangesNeeded?: boolean; content?: string; failure?: string | null }
+			| undefined;
+		// The structured failure signal (schema field or sentinel line) is
+		// checked before any prose heuristics — it is the deterministic path.
+		const reportedFailure = so?.failure ?? extractReportedFailure(result.text);
+		if (reportedFailure) {
+			throw new AgentReportedFailureError(`page update "${params.pageTitle}"`, reportedFailure);
+		}
+		if (so?.noChangesNeeded) {
+			return { content: null, diagrams: [], usage };
+		}
+		if (isCodex && result.text.trim() === NO_CHANGES_SENTINEL) {
+			return { content: null, diagrams: [], usage };
+		}
+		const rawContent = stripLeadingTitleHeading(so?.content ?? result.text, params.pageTitle);
+		assertNoAgenticInfrastructureFailure(rawContent, `page update "${params.pageTitle}"`);
+		const sanitized = sanitizeLeakyHeadings(rawContent);
+		const { content: diagramContent, diagrams } = enforceDiagramPolicy(sanitized);
+		const content = enforceLinkPolicy(diagramContent, {
+			repoUrl: params.repoUrl,
+			defaultBranch: params.defaultBranch,
+			commitSha: params.commitSha,
+			repoFiles: params.repoFiles,
+		});
+		assertGeneratedPageValid({
+			title: params.pageTitle,
+			content,
+			diagrams,
+		});
+		return { content, diagrams, usage };
+	} catch (error) {
+		throw withUsage(error, usage);
 	}
-	if (isCodex && result.text.trim() === NO_CHANGES_SENTINEL) {
-		return { content: null, diagrams: [], usage };
-	}
-	const rawContent = stripLeadingTitleHeading(so?.content ?? result.text, params.pageTitle);
-	const sanitized = sanitizeLeakyHeadings(rawContent);
-	const { content: diagramContent, diagrams } = enforceDiagramPolicy(sanitized);
-	const content = enforceLinkPolicy(diagramContent, {
-		repoUrl: params.repoUrl,
-		defaultBranch: params.defaultBranch,
-		repoFiles: params.repoFiles,
-	});
-	return { content, diagrams, usage };
 }
-
-// Re-exported for existing import sites; implementations live in
-// diagram-policy.ts alongside the fence-aware block scanner they share.
-export { extractMermaidDiagrams, isValidMermaidSyntax } from "./diagram-policy.js";

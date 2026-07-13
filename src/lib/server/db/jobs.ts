@@ -49,14 +49,13 @@ export function completeJob(id: number): void {
 	).run(id);
 }
 
-export function completeJobWithTokens(
-	id: number,
-	tokens: {
-		promptTokens: number;
-		completionTokens: number;
-		cost: number;
-	},
-): void {
+export interface JobTokenTotals {
+	promptTokens: number;
+	completionTokens: number;
+	cost: number;
+}
+
+export function completeJobWithTokens(id: number, tokens: JobTokenTotals): void {
 	const db = getDb();
 	db.prepare(
 		`UPDATE jobs SET
@@ -70,11 +69,36 @@ export function completeJobWithTokens(
 	).run(tokens.promptTokens, tokens.completionTokens, tokens.cost, id);
 }
 
+export function updateJobTokens(id: number, tokens: JobTokenTotals): void {
+	const db = getDb();
+	db.prepare(
+		`UPDATE jobs SET
+			total_prompt_tokens = ?,
+			total_completion_tokens = ?,
+			total_cost = ?
+		 WHERE id = ?`,
+	).run(tokens.promptTokens, tokens.completionTokens, tokens.cost, id);
+}
+
 export function failJob(id: number, error: string): void {
 	const db = getDb();
 	db.prepare(
 		"UPDATE jobs SET status = 'failed', error_message = ?, completed_at = datetime('now') WHERE id = ?",
 	).run(error, id);
+}
+
+export function failJobWithTokens(id: number, error: string, tokens: JobTokenTotals): void {
+	const db = getDb();
+	db.prepare(
+		`UPDATE jobs SET
+			status = 'failed',
+			error_message = ?,
+			completed_at = datetime('now'),
+			total_prompt_tokens = ?,
+			total_completion_tokens = ?,
+			total_cost = ?
+		 WHERE id = ?`,
+	).run(error, tokens.promptTokens, tokens.completionTokens, tokens.cost, id);
 }
 
 /** Cancel a pending or processing job. Returns true if the job was actually updated. */

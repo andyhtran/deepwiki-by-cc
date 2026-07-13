@@ -1,45 +1,23 @@
 <script lang="ts">
-import type { Tokens } from "marked";
 import { splitOnMermaidFences } from "$lib/markdown-fences.js";
+import type { PageHeading } from "$lib/wiki-markdown.js";
 import MermaidDiagram from "./MermaidDiagram.svelte";
 
-export interface PageHeading {
-	id: string;
-	text: string;
-	level: number;
-}
+export type { PageHeading };
 
 type Segment = { type: "html"; value: string } | { type: "mermaid"; code: string };
-
-function escapeHtml(input: string): string {
-	return input
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;");
-}
-
-// Render-time fallback for wikis generated before the server-side link policy
-// (or for links that slipped past it). Models sometimes emit file references
-// as absolute filesystem paths; if the tail of such a path matches one of the
-// page's declared source files, treat it as a reference to that file.
-function findRepoFileSuffix(href: string, fileSet: Set<string>): string | null {
-	if (!href.startsWith("/") || href.startsWith("//")) return null;
-	const trimmed = href.replace(/^\/+/, "");
-	if (!trimmed) return null;
-	const parts = trimmed.split("/");
-	for (let i = 0; i < parts.length; i++) {
-		const suffix = parts.slice(i).join("/");
-		if (fileSet.has(suffix)) return suffix;
-	}
-	return null;
-}
 
 let {
 	page,
 	sourceBaseUrl,
+	sourceFilesPosition = "bottom",
 	onHeadings,
-}: { page: any; sourceBaseUrl?: string; onHeadings?: (headings: PageHeading[]) => void } = $props();
+}: {
+	page: any;
+	sourceBaseUrl?: string;
+	sourceFilesPosition?: "top" | "bottom";
+	onHeadings?: (headings: PageHeading[]) => void;
+} = $props();
 let segments: Segment[] = $state([]);
 
 $effect(() => {
@@ -54,74 +32,14 @@ $effect(() => {
 
 async function renderMarkdown(markdown: string) {
 	const { marked } = await import("marked");
-	const hljs = (await import("highlight.js")).default;
 	const DOMPurify = (await import("dompurify")).default;
+	const { createWikiRenderer } = await import("$lib/wiki-markdown.js");
 
-	const extractedHeadings: PageHeading[] = [];
-	// Shared across segments so heading IDs remain globally unique on the page.
-	const idCounts: Record<string, number> = {};
-
-	const renderer = new marked.Renderer();
-
-	renderer.code = ({ text, lang }: { text: string; lang?: string }) => {
-		if (lang && hljs.getLanguage(lang)) {
-			const highlighted = hljs.highlight(text, { language: lang }).value;
-			return `<pre><code class="hljs language-${lang}">${highlighted}</code></pre>`;
-		}
-		const auto = hljs.highlightAuto(text).value;
-		return `<pre><code class="hljs">${auto}</code></pre>`;
-	};
-
-	// Bind-before-override captures `this === renderer` so the original
-	// implementation's call to `this.parser.parseInline(tokens)` resolves the
-	// parser that marked attaches to the renderer at parse time.
-	const originalLink = renderer.link.bind(renderer);
-	const originalImage = renderer.image.bind(renderer);
-	const pageFileSet = new Set<string>(
-		Array.isArray(page?.file_paths) ? (page.file_paths as string[]) : [],
-	);
-
-	renderer.link = (token: Tokens.Link) => {
-		const href = token.href ?? "";
-		const suffix = findRepoFileSuffix(href, pageFileSet);
-		if (!suffix) return originalLink(token);
-		if (sourceBaseUrl) {
-			return originalLink({ ...token, href: `${sourceBaseUrl}${suffix}` });
-		}
-		// No GitHub base URL available — drop the link and render the repo
-		// path as inline code so the reader still sees which file was meant.
-		return `<code>${escapeHtml(suffix)}</code>`;
-	};
-
-	renderer.image = (token: Tokens.Image) => {
-		const href = token.href ?? "";
-		const suffix = findRepoFileSuffix(href, pageFileSet);
-		if (!suffix) return originalImage(token);
-		// GitHub blob URLs don't serve raw image content, so fall back to
-		// inline code regardless of whether sourceBaseUrl is set.
-		return `<code>${escapeHtml(suffix)}</code>`;
-	};
-
-	renderer.heading = ({ text, depth }: { text: string; depth: number }) => {
-		const plainText = text.replace(/<[^>]+>/g, "");
-		let id = plainText
-			.toLowerCase()
-			.replace(/[^\w]+/g, "-")
-			.replace(/^-|-$/g, "");
-
-		if (idCounts[id] !== undefined) {
-			idCounts[id]++;
-			id = `${id}-${idCounts[id]}`;
-		} else {
-			idCounts[id] = 0;
-		}
-
-		if (depth === 2 || depth === 3) {
-			extractedHeadings.push({ id, text: plainText, level: depth });
-		}
-
-		return `<h${depth} id="${id}">${text}</h${depth}>`;
-	};
+	// One renderer across all segments so heading IDs remain globally unique.
+	const { renderer, headings } = createWikiRenderer({
+		pageFilePaths: Array.isArray(page?.file_paths) ? (page.file_paths as string[]) : [],
+		sourceBaseUrl,
+	});
 
 	const chunks = splitOnMermaidFences(markdown);
 	const nextSegments: Segment[] = [];
@@ -141,7 +59,7 @@ async function renderMarkdown(markdown: string) {
 	}
 
 	segments = nextSegments;
-	onHeadings?.(extractedHeadings);
+	onHeadings?.(headings);
 }
 
 function formatMs(ms: number | null): string {
@@ -152,6 +70,25 @@ function formatMs(ms: number | null): string {
 }
 </script>
 
+{#snippet relevantFiles(position: "top" | "bottom")}
+	{#if page.file_paths?.length > 0}
+		<details class="relevant-files" class:at-top={position === 'top'}>
+			<summary>Relevant source files ({page.file_paths.length})</summary>
+			<ul>
+				{#each page.file_paths as path}
+					<li>
+						{#if sourceBaseUrl}
+							<a href="{sourceBaseUrl}{path}" target="_blank" rel="noopener noreferrer"><code>{path}</code></a>
+						{:else}
+							<code>{path}</code>
+						{/if}
+					</li>
+				{/each}
+			</ul>
+		</details>
+	{/if}
+{/snippet}
+
 {#if page}
 	<article class="wiki-page">
 		<h1>{page.title}</h1>
@@ -159,6 +96,10 @@ function formatMs(ms: number | null): string {
 			<div class="generating-badge">Generating...</div>
 		{:else if page.status === 'failed'}
 			<div class="error-badge">Generation failed: {page.error_message || 'Unknown error'}</div>
+		{/if}
+
+		{#if sourceFilesPosition === 'top'}
+			{@render relevantFiles('top')}
 		{/if}
 
 		<div class="content">
@@ -173,21 +114,8 @@ function formatMs(ms: number | null): string {
 			{/each}
 		</div>
 
-		{#if page.file_paths?.length > 0}
-			<div class="source-files">
-				<h3>Source Files</h3>
-				<ul>
-					{#each page.file_paths as path}
-						<li>
-							{#if sourceBaseUrl}
-								<a href="{sourceBaseUrl}{path}" target="_blank" rel="noopener noreferrer"><code>{path}</code></a>
-							{:else}
-								<code>{path}</code>
-							{/if}
-						</li>
-					{/each}
-				</ul>
-			</div>
+		{#if sourceFilesPosition === 'bottom'}
+			{@render relevantFiles('bottom')}
 		{/if}
 
 		{#if page.model || page.generation_time_ms || page.prompt_tokens}
@@ -267,6 +195,34 @@ function formatMs(ms: number | null): string {
 		margin-bottom: 1rem;
 	}
 
+	/* Line-range citations render as compact mono badges so grounding scans
+	   as metadata instead of interrupting the prose. */
+	.content :global(a.citation) {
+		display: inline-block;
+		font-family: 'SF Mono', SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace;
+		font-size: 0.72rem;
+		line-height: 1.5;
+		padding: 0 0.5em;
+		background: var(--color-bg-subtle);
+		/* border-muted matches the pill's own background in dark mode, making
+		   the outline invisible — border-default stays hairline in both themes. */
+		border: 1px solid var(--color-border-default);
+		border-radius: 2em;
+		color: var(--color-accent-fg);
+		text-decoration: none;
+		white-space: nowrap;
+		vertical-align: 0.1em;
+	}
+
+	.content :global(a.citation:hover) {
+		border-color: var(--color-accent-fg);
+	}
+
+	.content :global(p.sources-line) {
+		font-size: 0.8rem;
+		color: var(--color-fg-muted);
+	}
+
 	.content :global(pre) {
 		background: var(--color-bg-subtle);
 		border: 1px solid var(--color-border-default);
@@ -310,56 +266,78 @@ function formatMs(ms: number | null): string {
 		color: var(--color-fg-emphasis);
 	}
 
+	/* Content-width with hairline row dividers only: a full border grid at
+	   100% width makes every table read as heavy boilerplate regardless of
+	   its content. */
 	.content :global(table) {
-		width: 100%;
+		width: auto;
+		max-width: 100%;
 		border-collapse: collapse;
 		margin-bottom: 1rem;
+		font-size: 0.9rem;
 	}
 
 	.content :global(th),
 	.content :global(td) {
-		padding: 0.5rem 0.75rem;
-		border: 1px solid var(--color-border-default);
+		padding: 0.4rem 1.25rem 0.4rem 0.5rem;
+		border: 0;
+		border-bottom: 1px solid var(--color-border-muted);
 		text-align: left;
+		vertical-align: top;
 	}
 
 	.content :global(th) {
 		background: var(--color-bg-subtle);
+		border-bottom-color: var(--color-border-default);
 		font-weight: 600;
 		color: var(--color-fg-emphasis);
 	}
 
-	.source-files {
-		margin-top: 2rem;
-		padding-top: 1rem;
-		border-top: 1px solid var(--color-border-muted);
+	/* A cell that is a single code span is a symbol or filename — never let
+	   it break mid-name. */
+	.content :global(td > code:only-child) {
+		white-space: nowrap;
 	}
 
-	.source-files h3 {
-		font-size: 0.9rem;
+	.relevant-files {
+		margin: 2rem 0 0;
+		padding: 0.5rem 0.75rem;
+		background: var(--color-bg-subtle);
+		border: 1px solid var(--color-border-muted);
+		border-radius: 6px;
+	}
+
+	.relevant-files.at-top {
+		margin: 0 0 1.5rem;
+	}
+
+	.relevant-files summary {
+		cursor: pointer;
+		font-size: 0.85rem;
 		color: var(--color-fg-muted);
-		margin-bottom: 0.5rem;
+		user-select: none;
 	}
 
-	.source-files ul {
+	.relevant-files ul {
 		list-style: none;
-		padding: 0;
+		padding: 0.5rem 0 0.25rem;
+		margin: 0;
 	}
 
-	.source-files li {
+	.relevant-files li {
 		margin-bottom: 0.25rem;
 	}
 
-	.source-files code {
+	.relevant-files code {
 		font-size: 0.8rem;
 		color: var(--color-accent-fg);
 	}
 
-	.source-files a {
+	.relevant-files a {
 		text-decoration: none;
 	}
 
-	.source-files a:hover code {
+	.relevant-files a:hover code {
 		text-decoration: underline;
 	}
 
@@ -391,7 +369,7 @@ function formatMs(ms: number | null): string {
 
 	/* On narrow screens, switch tables to block-level so wide tables can
 	   scroll horizontally inside the article instead of stretching the page
-	   layout. Desktop rendering (display: table, width: 100%) is unchanged. */
+	   layout. Desktop rendering (display: table, content width) is unchanged. */
 	@media (max-width: 767px) {
 		.content :global(table) {
 			display: block;

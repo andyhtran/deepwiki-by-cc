@@ -14,6 +14,8 @@ export interface InvokeGenerationModelOptions {
 	tools?: readonly string[];
 	/** Claude only: per-invocation spend cap. */
 	maxBudgetUsd?: number;
+	/** Job cancellation signal, forwarded to the CLI driver's retry loop. */
+	signal?: AbortSignal;
 }
 
 export interface InvokeGenerationModelResult {
@@ -45,6 +47,7 @@ export async function invokeGenerationModel(
 			cwd: options.cwd,
 			tools: options.tools,
 			maxBudgetUsd: options.maxBudgetUsd,
+			signal: options.signal,
 		});
 	}
 
@@ -56,5 +59,6 @@ export async function invokeGenerationModel(
 		timeoutMs: options.timeoutMs,
 		jsonSchema: options.jsonSchema,
 		cwd: options.cwd,
+		signal: options.signal,
 	});
 }

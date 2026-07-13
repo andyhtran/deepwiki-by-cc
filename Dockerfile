@@ -40,6 +40,7 @@ COPY --from=build --chown=deepwiki:deepwiki /app/src/lib/server/db/schema.sql ./
 
 COPY --chown=deepwiki:deepwiki docker/claude-settings.json /opt/claude-defaults/settings.json
 COPY --chown=deepwiki:deepwiki docker/entrypoint.sh /opt/claude-defaults/entrypoint.sh
+COPY --chown=deepwiki:deepwiki docker/sandbox-smoke.sh /opt/claude-defaults/sandbox-smoke.sh
 
 ENV NODE_ENV=production
 ENV PORT=8080

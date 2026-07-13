@@ -14,6 +14,7 @@ import {
 	computeCoreFileCoverage,
 	computeMermaidStats,
 	computeSizeStats,
+	computeStructureStats,
 	type EvalPage,
 } from "./lib.js";
 
@@ -123,6 +124,7 @@ const citation = computeCitationStats(pages, repoFiles);
 const coverage = computeCoreFileCoverage(pages, repoEntry.coreFiles);
 const mermaid = computeMermaidStats(pages);
 const size = computeSizeStats(pages);
+const structure = computeStructureStats(pages);
 
 async function runQa(): Promise<{
 	items: QaItemResult[];
@@ -280,7 +282,7 @@ const qa = args["skip-qa"] ? loadExistingQa() : await runQa();
 const scores = {
 	label: run.label,
 	scoredAt: new Date().toISOString(),
-	deterministic: { citation, coverage, mermaid, size },
+	deterministic: { citation, coverage, mermaid, size, structure },
 	qa,
 };
 writeFileSync(join(resultsDir, "scores.json"), JSON.stringify(scores, null, "\t"), "utf-8");
@@ -307,6 +309,12 @@ console.log(
 );
 console.log(
 	`Size:               ${size.sections} sections, ${size.completedPages}/${size.pages} pages, ~${size.totalWords} words (${size.failedPages} failed)`,
+);
+console.log(
+	`Structure:          ${structure.lineRangeCitations} line-range citations (${structure.lineRangeCitationsPerPage}/page), ` +
+		`${structure.sourcesLines} Sources lines / ${structure.h2Sections} H2 sections, ` +
+		`${structure.tables} tables, ${structure.crossLinks} cross-links, ` +
+		`${structure.pagesWithOpener}/${structure.completedPages} pages open with prose`,
 );
 if (qa) {
 	console.log(

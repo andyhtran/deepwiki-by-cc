@@ -25,6 +25,7 @@ export const load: PageServerLoad = async () => {
 			parallelPageLimit: config.parallelPageLimit,
 			display: {
 				showRepoOwner: config.showRepoOwner,
+				sourceFilesPosition: config.sourceFilesPosition,
 			},
 		},
 		generationModels,

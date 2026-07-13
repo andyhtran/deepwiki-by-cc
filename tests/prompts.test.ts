@@ -55,7 +55,15 @@ describe("buildOutlinePrompt", () => {
 
 	test("keeps Overview-first instruction", () => {
 		const prompt = buildOutlinePrompt(baseParams);
-		expect(prompt).toContain('The first section should always be "Overview"');
+		expect(prompt).toContain('The FIRST section is always "Overview"');
+	});
+
+	test("describes the canonical structure arc", () => {
+		const prompt = buildOutlinePrompt(baseParams);
+		expect(prompt).toContain("Architecture Overview");
+		expect(prompt).toContain("Glossary");
+		expect(prompt).toContain("ordered by runtime flow");
+		expect(prompt).toContain("Do NOT put numbers in section or page titles");
 	});
 
 	test("uses neutral evidence wording for code-vs-docs", () => {
@@ -82,6 +90,7 @@ describe("buildPagePrompt", () => {
 		seedFilePaths: ["src/index.ts", "src/utils.ts"],
 		suggestedDiagrams: ["architecture", "flow"],
 		outline: "- Overview\n  - Architecture Overview",
+		isSectionOverview: false,
 		outputMode: "schema" as const,
 	};
 
@@ -133,9 +142,62 @@ describe("buildPagePrompt", () => {
 		expect(prompt).toContain("```mermaid");
 	});
 
-	test("excludes diagram section when no diagrams", () => {
+	test("keeps diagram guidance even without suggestions, minus the suggestion line", () => {
 		const prompt = buildPagePrompt({ ...baseParams, suggestedDiagrams: [] });
-		expect(prompt).not.toContain("Mermaid diagrams");
+		expect(prompt).toContain("## Diagrams");
+		expect(prompt).toContain("```mermaid");
+		expect(prompt).not.toContain("Suggested types for this page");
+	});
+
+	test("defines the line-range citation contract", () => {
+		const prompt = buildPagePrompt(baseParams);
+		expect(prompt).toContain("## Citations");
+		expect(prompt).toContain("Sources line");
+		expect(prompt).toContain("#L<startLine>-L<endLine>");
+		expect(prompt).toContain("never guess them");
+	});
+
+	test("prefers citations over quoted code and forbids summary sections", () => {
+		const prompt = buildPagePrompt(baseParams);
+		expect(prompt).toContain("Only quote a code snippet");
+		expect(prompt).toContain("Do not add a summary or conclusion section");
+	});
+
+	test("instructs scannable layering and guards against inferred values", () => {
+		const prompt = buildPagePrompt(baseParams);
+		expect(prompt).toContain("at-a-glance element");
+		expect(prompt).toContain("one-sentence takeaway");
+		expect(prompt).toContain("Compress narration, never information");
+		expect(prompt).toContain("never infer a value from what would be sensible design");
+	});
+
+	test("section overview page acts as a hub with the component map and child links", () => {
+		const prompt = buildPagePrompt({ ...baseParams, isSectionOverview: true });
+		expect(prompt).toContain("This page is its section's overview");
+		expect(prompt).toContain("linking each of the section's other pages");
+		expect(prompt).not.toContain("Do NOT open with the section's component map");
+	});
+
+	test("child pages vary the opener and never repeat the section's component map", () => {
+		const prompt = buildPagePrompt(baseParams);
+		expect(prompt).toContain("Do NOT open with the section's component map");
+		expect(prompt).toContain("tell what kind of page this is from its first visual element");
+		expect(prompt).not.toContain("This page is its section's overview");
+	});
+
+	test("guides element selection by content type", () => {
+		const prompt = buildPagePrompt(baseParams);
+		expect(prompt).toContain("## Structural Elements");
+		expect(prompt).toContain("Never present sequential behavior as a table");
+		expect(prompt).toContain("Tailor column headers to the content");
+		expect(prompt).toContain("pair a relationship diagram with a field table");
+	});
+
+	test("enforces table hygiene: no citations in cells, small tables", () => {
+		const prompt = buildPagePrompt(baseParams);
+		expect(prompt).toContain("2-4 columns");
+		expect(prompt).toContain("by symbol only");
+		expect(prompt).toContain("never as file:line citations");
 	});
 
 	test("includes outline context", () => {

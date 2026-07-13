@@ -1,5 +1,6 @@
 import pLimit from "p-limit";
 import type { Job, WikiOutline } from "$lib/types.js";
+import { CodexSandboxError } from "../ai/codex-cli.js";
 import {
 	type GenerationUsage,
 	generateOutline,
@@ -7,6 +8,7 @@ import {
 	generatePageUpdate,
 } from "../ai/generator.js";
 import { normalizeOutline } from "../ai/outline-normalizer.js";
+import { preflightAgenticSandbox } from "../ai/sandbox-preflight.js";
 import { calculateCost, getEffectiveConfig, resolveGenerationModel } from "../config.js";
 import {
 	deleteDocumentsByPaths,
@@ -14,7 +16,7 @@ import {
 	getRepoFilePaths,
 	insertDocument,
 } from "../db/documents.js";
-import { updateJobParams, updateJobWikiId } from "../db/jobs.js";
+import { type JobTokenTotals, updateJobParams, updateJobWikiId } from "../db/jobs.js";
 import { createRepo, getRepo, updateRepo } from "../db/repos.js";
 import { getAllSettings } from "../db/settings.js";
 import {
@@ -35,26 +37,65 @@ import {
 	prepareLocalRepo,
 } from "../pipeline/git.js";
 import { buildFileTree, scanRepository } from "../pipeline/scanner.js";
+import { JobCancelledError, throwIfCancelled, withGenerationRetry } from "./retry.js";
+import {
+	formatWikiValidationIssues,
+	getInvalidCompletedPageErrors,
+	validateWikiPages,
+} from "./wiki-validation.js";
 
 type ProgressFn = (progress: number, message: string) => void;
 
-/** Thrown when a job is cancelled mid-flight via the abort signal. */
-class JobCancelledError extends Error {
-	constructor() {
-		super("Job cancelled");
-		this.name = "JobCancelledError";
+// Same shape as the jobs-table totals on purpose: the worker passes these
+// straight to completeJobWithTokens.
+export type GenerationTotals = JobTokenTotals;
+
+export function createGenerationTotals(): GenerationTotals {
+	return { promptTokens: 0, completionTokens: 0, cost: 0 };
+}
+
+function throwIfWikiValidationIssues(args: {
+	wikiId: number;
+	pages: ReturnType<typeof getWikiPages>;
+	outline?: WikiOutline;
+	scopePageDbIds?: ReadonlySet<number>;
+	totalPages: number;
+	action: string;
+	durationMs?: number;
+}): void {
+	const issues = validateWikiPages({
+		pages: args.pages,
+		outline: args.outline,
+		scopePageDbIds: args.scopePageDbIds,
+	});
+	if (issues.length === 0) return;
+
+	const wikiUpdate: Parameters<typeof updateWiki>[1] = { status: "failed" };
+	if (args.durationMs !== undefined) {
+		wikiUpdate.generation_duration_ms = args.durationMs;
 	}
+	updateWiki(args.wikiId, wikiUpdate);
+
+	throw new Error(formatWikiValidationIssues(issues, args.totalPages, args.action));
 }
 
-/** Throws if the signal has been aborted (i.e. the job was cancelled). */
-function throwIfCancelled(signal?: AbortSignal): void {
-	if (signal?.aborted) throw new JobCancelledError();
-}
-
-function accumulateUsage(
-	totals: { promptTokens: number; completionTokens: number; cost: number },
-	usage: GenerationUsage,
+function completeWikiIfValid(
+	wikiId: number,
+	outline: WikiOutline,
+	pages: ReturnType<typeof getWikiPages> = getWikiPages(wikiId),
 ): void {
+	const issues = validateWikiPages({ pages, outline });
+	for (const [pageId, error] of getInvalidCompletedPageErrors(issues)) {
+		const page = pages.find((candidate) => candidate.page_id === pageId);
+		if (page?.status === "completed") {
+			updateWikiPage(page.id, { status: "failed", error_message: error });
+		}
+	}
+	const isValid = pages.length > 0 && issues.length === 0;
+	updateWiki(wikiId, { status: isValid ? "completed" : "failed" });
+}
+
+function accumulateUsage(totals: GenerationTotals, usage: GenerationUsage): void {
 	totals.promptTokens += usage.promptTokens;
 	totals.completionTokens += usage.completionTokens;
 	// Prefer the CLI-reported cost: it prices cache creation/reads correctly,
@@ -64,15 +105,97 @@ function accumulateUsage(
 		calculateCost(usage.modelId, usage.promptTokens, usage.completionTokens, usage.cachedTokens);
 }
 
+function accumulateAttachedUsage(totals: GenerationTotals, error: unknown): void {
+	const usage = (error as { usage?: GenerationUsage } | null | undefined)?.usage;
+	if (usage) accumulateUsage(totals, usage);
+}
+
+async function runSandboxPreflight(
+	modelId: string,
+	signal: AbortSignal | undefined,
+	totals: GenerationTotals,
+): Promise<void> {
+	try {
+		const usage = await preflightAgenticSandbox(modelId, signal);
+		if (usage) accumulateUsage(totals, usage);
+	} catch (error) {
+		accumulateAttachedUsage(totals, error);
+		throw error;
+	}
+}
+
+function createPageUsageTracker(jobTotals: GenerationTotals): {
+	totals: GenerationTotals;
+	lastUsage: () => GenerationUsage | undefined;
+	record: (usage: GenerationUsage) => void;
+} {
+	const totals = createGenerationTotals();
+	let lastUsage: GenerationUsage | undefined;
+	return {
+		totals,
+		lastUsage: () => lastUsage,
+		record: (usage) => {
+			accumulateUsage(jobTotals, usage);
+			accumulateUsage(totals, usage);
+			lastUsage = usage;
+		},
+	};
+}
+
+// Marks the failed page row with whatever usage the failed attempts accrued,
+// then converts the error into control flow: sandbox breakage aborts the
+// whole job (every remaining page would fail identically — onSandboxFailure
+// tells the caller to skip queued siblings), cancellation rethrows so the job
+// fails as "Job cancelled" even when this was the last in-flight page
+// (siblings would otherwise all settle and validation would report a
+// misleading page-failure message), and anything else is swallowed so
+// sibling pages keep generating.
+function recordPageFailure(args: {
+	error: unknown;
+	logger: typeof log.generation;
+	action: "generation" | "update";
+	pageTitle: string;
+	pageDbId: number;
+	startTime: number;
+	pageUsage: ReturnType<typeof createPageUsageTracker>;
+	onSandboxFailure: () => void;
+}): void {
+	const msg = args.error instanceof Error ? args.error.message : String(args.error);
+	args.logger.error({ page: args.pageTitle, err: msg }, `page ${args.action} failed`);
+	const failureUpdate: Parameters<typeof updateWikiPage>[1] = {
+		status: "failed",
+		error_message: msg,
+		generation_time_ms: Date.now() - args.startTime,
+	};
+	const failedUsage = args.pageUsage.lastUsage();
+	if (failedUsage) {
+		failureUpdate.prompt_tokens = args.pageUsage.totals.promptTokens;
+		failureUpdate.completion_tokens = args.pageUsage.totals.completionTokens;
+		failureUpdate.model = failedUsage.modelId;
+	}
+	updateWikiPage(args.pageDbId, failureUpdate);
+	if (args.error instanceof CodexSandboxError) {
+		args.onSandboxFailure();
+		throw args.error;
+	}
+	if (args.error instanceof JobCancelledError) {
+		throw args.error;
+	}
+}
+
+function throwFirstRejected(results: readonly PromiseSettledResult<unknown>[]): void {
+	const rejection = results.find(
+		(result): result is PromiseRejectedResult => result.status === "rejected",
+	);
+	if (rejection) throw rejection.reason;
+}
+
 export async function handleFullGeneration(
 	job: Job,
 	progress: ProgressFn,
 	signal?: AbortSignal,
-): Promise<{
-	promptTokens: number;
-	completionTokens: number;
-	cost: number;
-}> {
+	totals: GenerationTotals = createGenerationTotals(),
+): Promise<GenerationTotals> {
 	const params = (job.params ? JSON.parse(job.params) : {}) as Record<string, unknown>;
 	const repoUrl = params.repoUrl as string;
 	if (!repoUrl) throw new Error("Missing repoUrl in job params");
@@ -81,11 +204,6 @@ export async function handleFullGeneration(
 	const localPath = params.localPath as string | undefined;
 
 	const parsed = parseRepoInput(repoUrl);
-	const totals = {
-		promptTokens: 0,
-		completionTokens: 0,
-		cost: 0,
-	};
 	const generationStart = Date.now();
 
 	const effective = getEffectiveConfig(getAllSettings());
@@ -126,6 +244,13 @@ export async function handleFullGeneration(
 	const skipDataPrep = commitSha != null && repo.last_commit_sha === commitSha;
 
 	log.generation.info({ clonePath, commitSha: commitSha ?? "unknown" }, "clone ready");
+
+	// Fail in seconds if the runtime can't do sandboxed reads, instead of
+	// paying for an outline plus N pages that would all fail validation.
+	throwIfCancelled(signal);
+	progress(3, "Verifying agent sandbox...");
+	await runSandboxPreflight(generationModel, signal, totals);
+	throwIfCancelled(signal);
 
 	progress(
 		3,
@@ -173,15 +298,26 @@ export async function handleFullGeneration(
 	);
 	const languages = [...new Set(files.filter((f) => f.language).map((f) => f.language!))];
 
-	const { outline: rawOutline, usage: outlineUsage } = await generateOutline({
-		repoName: `${parsed.owner}/${parsed.name}`,
-		fileTree,
-		readme: readme?.content || null,
-		fileCount: files.length,
-		languages,
-		modelId: generationModel,
-	});
-	accumulateUsage(totals, outlineUsage);
+	// Outline output is stochastic like page output — a validation or parse
+	// failure gets one fresh attempt instead of failing the whole job. Every
+	// attempt's spend lands in totals, including failed ones.
+	throwIfCancelled(signal);
+	const { outline: rawOutline } = await withGenerationRetry(
+		"wiki outline",
+		signal,
+		() =>
+			generateOutline({
+				repoName: `${parsed.owner}/${parsed.name}`,
+				fileTree,
+				readme: readme?.content || null,
+				fileCount: files.length,
+				languages,
+				modelId: generationModel,
+				signal,
+			}),
+		{ onAttemptUsage: (usage) => accumulateUsage(totals, usage) },
+	);
+	throwIfCancelled(signal);
 
 	// Deterministic post-processing guards against model drift: dedupe
 	// filePaths, drop hallucinated paths, inject entrypoints into code-starved
@@ -251,11 +387,16 @@ export async function handleFullGeneration(
 		"generating pages",
 	);
 	const limit = pLimit(effective.parallelPageLimit);
+	const repoFilePaths = files.map((f) => f.filePath);
+	// A broken sandbox fails every page identically; once one page proves it,
+	// skip the queued siblings instead of spawning more doomed CLI runs.
+	let sandboxFailed = false;
 
-	await Promise.all(
+	const generationResults = await Promise.allSettled(
 		allPages.map(({ page, sectionTitle }) =>
 			limit(async () => {
 				throwIfCancelled(signal);
+				if (sandboxFailed) return;
 
 				const wikiPage = wikiPageMap.get(page.id);
 				if (!wikiPage) return;
@@ -263,38 +404,51 @@ export async function handleFullGeneration(
 				updateWikiPage(wikiPage.id, { status: "generating" });
 
 				const startTime = Date.now();
+				const pageUsage = createPageUsageTracker(totals);
 				try {
-					const { content, diagrams, usage } = await generatePage({
-						repoName: `${parsed.owner}/${parsed.name}`,
-						repoUrl: parsed.url,
-						defaultBranch,
-						repoFiles: files.map((f) => f.filePath),
-						page,
-						sectionTitle,
-						outline,
-						generationModel,
-						clonePath,
-					});
+					const { content, diagrams, usage } = await withGenerationRetry(
+						page.title,
+						signal,
+						() =>
+							generatePage({
+								repoName: `${parsed.owner}/${parsed.name}`,
+								repoUrl: parsed.url,
+								defaultBranch,
+								repoFiles: repoFilePaths,
+								page,
+								sectionTitle,
+								outline,
+								generationModel,
+								clonePath,
+								commitSha,
+								signal,
+							}),
+						{ onAttemptUsage: pageUsage.record },
+					);
 
 					const generationTimeMs = Date.now() - startTime;
-					accumulateUsage(totals, usage);
 
 					updateWikiPage(wikiPage.id, {
 						content,
 						diagrams: JSON.stringify(diagrams),
 						status: "completed",
-						prompt_tokens: usage.promptTokens,
-						completion_tokens: usage.completionTokens,
+						prompt_tokens: pageUsage.totals.promptTokens,
+						completion_tokens: pageUsage.totals.completionTokens,
 						model: usage.modelId,
 						generation_time_ms: generationTimeMs,
 					});
 				} catch (error) {
-					const msg = error instanceof Error ? error.message : String(error);
-					log.generation.error({ page: page.title, err: msg }, "page generation failed");
-					updateWikiPage(wikiPage.id, {
-						status: "failed",
-						error_message: msg,
-						generation_time_ms: Date.now() - startTime,
+					recordPageFailure({
+						error,
+						logger: log.generation,
+						action: "generation",
+						pageTitle: page.title,
+						pageDbId: wikiPage.id,
+						startTime,
+						pageUsage,
+						onSandboxFailure: () => {
+							sandboxFailed = true;
+						},
 					});
 				}
 
@@ -305,8 +459,18 @@ export async function handleFullGeneration(
 			}),
 		),
 	);
+	throwFirstRejected(generationResults);
 
 	const generationDurationMs = Date.now() - generationStart;
+	throwIfWikiValidationIssues({
+		wikiId: wiki.id,
+		pages: getWikiPages(wiki.id),
+		outline,
+		totalPages,
+		action: "generation",
+		durationMs: generationDurationMs,
+	});
+
 	updateWiki(wiki.id, { status: "completed", generation_duration_ms: generationDurationMs });
 	progress(95, "Wiki generation complete!");
 
@@ -328,19 +492,11 @@ export async function handleSync(
 	job: Job,
 	progress: ProgressFn,
 	signal?: AbortSignal,
-): Promise<{
-	promptTokens: number;
-	completionTokens: number;
-	cost: number;
-}> {
+	totals: GenerationTotals = createGenerationTotals(),
+): Promise<GenerationTotals> {
 	const params = (job.params ? JSON.parse(job.params) : {}) as Record<string, unknown>;
 	const owner = params.owner as string;
 	const repoName = params.repo as string;
-	const totals = {
-		promptTokens: 0,
-		completionTokens: 0,
-		cost: 0,
-	};
 	const effective = getEffectiveConfig(getAllSettings());
 	const generationModel = resolveGenerationModel(
 		typeof params.generationModel === "string" ? params.generationModel : effective.generationModel,
@@ -388,8 +544,8 @@ export async function handleSync(
 	await rescanChangedFiles(repo.id, clonePath, changedFiles, progress);
 
 	const wikiOutline = JSON.parse(wiki.structure) as WikiOutline;
-	const { buildOutlineSummary } = await import("../ai/generator.js");
-	const outlineSummary = buildOutlineSummary(wikiOutline);
+	const { buildOutlineSummaryWithLinks } = await import("../ai/generator.js");
+	const outlineSummary = buildOutlineSummaryWithLinks(wikiOutline, `${owner}/${repoName}`);
 
 	// Include commit messages so the update prompt has semantic context about what changed
 	const fileSummary = `${changedFiles.length} files changed across ${diffResult.commitCount} commits`;
@@ -407,7 +563,9 @@ export async function handleSync(
 		`${owner}/${repoName}`,
 		repo.url,
 		repo.default_branch,
+		commitSha,
 		getRepoFilePaths(repo.id),
+		wikiOutline,
 		outlineSummary,
 		generationModel,
 		effective.parallelPageLimit,
@@ -432,7 +590,8 @@ async function rescanChangedFiles(
 
 	const { scanRepository: scan } = await import("../pipeline/scanner.js");
 	const allFiles = scan(clonePath);
-	const changedScanned = allFiles.filter((f) => changedFiles.includes(f.filePath));
+	const changedSet = new Set(changedFiles);
+	const changedScanned = allFiles.filter((f) => changedSet.has(f.filePath));
 
 	for (const file of changedScanned) {
 		insertDocument({
@@ -453,7 +612,9 @@ async function updateAffectedPages(
 	repoName: string,
 	repoUrl: string,
 	defaultBranch: string,
+	commitSha: string | null,
 	repoFiles: readonly string[],
+	wikiOutline: WikiOutline,
 	outlineSummary: string,
 	generationModel: string,
 	parallelPageLimit: number,
@@ -480,20 +641,59 @@ async function updateAffectedPages(
 		return totals;
 	}
 
-	const totalAffected = allAffected.length;
+	// An affected page without stored content (it failed before ever
+	// completing) has nothing to update — only resume can regenerate it. It
+	// must stay out of this run's scope entirely: marking it 'generating' and
+	// then skipping it would wedge that status and fail scoped validation.
+	const updatablePages = allAffected.filter((page) => page.content);
+	if (updatablePages.length < allAffected.length) {
+		log.generation.warn(
+			{ skipped: allAffected.length - updatablePages.length },
+			"affected pages without stored content skipped; resume regenerates them",
+		);
+	}
+	if (updatablePages.length === 0) {
+		// Nothing this sync can do — still re-derive the wiki status so the
+		// contentless pages keep it failed/resumable rather than stale-completed.
+		completeWikiIfValid(wiki.id, wikiOutline);
+		progress(95, "Update complete!");
+		return totals;
+	}
+
+	// Mark the wiki in-flight so a mid-sync crash or cancel downgrades it to
+	// failed (resumable) via the worker, instead of leaving a stale 'completed'
+	// wiki with half-updated pages.
+	updateWiki(wiki.id, { status: "generating" });
+	for (const page of updatablePages) {
+		updateWikiPage(page.id, { status: "generating", error_message: null });
+	}
+
+	throwIfCancelled(signal);
+	progress(62, "Verifying agent sandbox...");
+	await runSandboxPreflight(generationModel, signal, totals);
+	throwIfCancelled(signal);
+
+	const totalAffected = updatablePages.length;
+	const affectedPageIds = new Set(updatablePages.map((page) => page.id));
 	let completedCount = 0;
 	log.generation.info(
 		{ concurrency: parallelPageLimit, pages: totalAffected, model: generationModel },
 		"updating pages",
 	);
 	const limit = pLimit(parallelPageLimit);
+	// A broken sandbox fails every page identically; once one page proves it,
+	// skip the queued siblings instead of spawning more doomed CLI runs.
+	let sandboxFailed = false;
 
-	await Promise.all(
-		allAffected.map((page) =>
+	const updateResults = await Promise.allSettled(
+		updatablePages.map((page) =>
 			limit(async () => {
 				throwIfCancelled(signal);
+				if (sandboxFailed) return;
 
-				if (!page.content) {
+				// The filter above guarantees content; this narrows the type.
+				const currentPageContent = page.content;
+				if (!currentPageContent) {
 					completedCount++;
 					return;
 				}
@@ -501,37 +701,45 @@ async function updateAffectedPages(
 				const filePaths = page.file_paths ? (JSON.parse(page.file_paths) as string[]) : [];
 
 				const startTime = Date.now();
+				const pageUsage = createPageUsageTracker(totals);
 				try {
 					const {
 						content: updatedContent,
 						diagrams: updatedDiagrams,
 						usage,
-					} = await generatePageUpdate({
-						repoName,
-						repoUrl,
-						defaultBranch,
-						repoFiles,
-						changeTitle: title,
-						changeDescription: body,
-						changeDiff: diff,
-						currentPageContent: page.content,
-						pageTitle: page.title,
-						filePaths,
-						outline: outlineSummary,
-						generationModel,
-						clonePath,
-					});
+					} = await withGenerationRetry(
+						page.title,
+						signal,
+						() =>
+							generatePageUpdate({
+								repoName,
+								repoUrl,
+								defaultBranch,
+								repoFiles,
+								changeTitle: title,
+								changeDescription: body,
+								changeDiff: diff,
+								currentPageContent,
+								pageTitle: page.title,
+								filePaths,
+								outline: outlineSummary,
+								generationModel,
+								clonePath,
+								commitSha,
+								signal,
+							}),
+						{ onAttemptUsage: pageUsage.record },
+					);
 
 					const generationTimeMs = Date.now() - startTime;
-					accumulateUsage(totals, usage);
 
 					// Always update page metadata (model, tokens, time, status) even
 					// when the LLM returns no content changes — so stats stay accurate
 					// for the current generation run.
 					const pageUpdate: Parameters<typeof updateWikiPage>[1] = {
 						model: usage.modelId,
-						prompt_tokens: usage.promptTokens,
-						completion_tokens: usage.completionTokens,
+						prompt_tokens: pageUsage.totals.promptTokens,
+						completion_tokens: pageUsage.totals.completionTokens,
 						generation_time_ms: generationTimeMs,
 						status: "completed" as const,
 						error_message: null,
@@ -544,12 +752,17 @@ async function updateAffectedPages(
 
 					updateWikiPage(page.id, pageUpdate);
 				} catch (error) {
-					const msg = error instanceof Error ? error.message : String(error);
-					log.generation.error({ page: page.title, err: msg }, "page update failed");
-					updateWikiPage(page.id, {
-						status: "failed",
-						error_message: msg,
-						generation_time_ms: Date.now() - startTime,
+					recordPageFailure({
+						error,
+						logger: log.generation,
+						action: "update",
+						pageTitle: page.title,
+						pageDbId: page.id,
+						startTime,
+						pageUsage,
+						onSandboxFailure: () => {
+							sandboxFailed = true;
+						},
 					});
 				}
 
@@ -559,8 +772,20 @@ async function updateAffectedPages(
 			}),
 		),
 	);
+	throwFirstRejected(updateResults);
 
-	updateWiki(wiki.id, { status: "completed" });
+	const pagesAfterUpdate = getWikiPages(wiki.id);
+	throwIfWikiValidationIssues({
+		wikiId: wiki.id,
+		pages: pagesAfterUpdate,
+		scopePageDbIds: affectedPageIds,
+		totalPages: totalAffected,
+		action: "update",
+	});
+
+	// Scoped validation decides whether this update job succeeded. Completion is
+	// stricter: every outlined page must exist and pass full stored-page checks.
+	completeWikiIfValid(wiki.id, wikiOutline, pagesAfterUpdate);
 	progress(95, "Update complete!");
 
 	return totals;
@@ -570,11 +795,8 @@ export async function handleResumeGeneration(
 	job: Job,
 	progress: ProgressFn,
 	signal?: AbortSignal,
-): Promise<{
-	promptTokens: number;
-	completionTokens: number;
-	cost: number;
-}> {
+	totals: GenerationTotals = createGenerationTotals(),
+): Promise<GenerationTotals> {
 	const params = (job.params ? JSON.parse(job.params) : {}) as Record<string, unknown>;
 	const wikiId = params.wikiId as number;
 	if (!wikiId) throw new Error("Missing wikiId in job params");
@@ -584,12 +806,6 @@ export async function handleResumeGeneration(
 
 	const repo = wiki.repo_id ? getRepo(wiki.repo_id) : undefined;
 	if (!repo) throw new Error(`Repo not found for wiki ${wikiId}`);
-
-	const totals = {
-		promptTokens: 0,
-		completionTokens: 0,
-		cost: 0,
-	};
 
 	const effective = getEffectiveConfig(getAllSettings());
 	const generationModel = resolveGenerationModel(
@@ -617,6 +833,10 @@ export async function handleResumeGeneration(
 	}
 
 	log.resume.info({ wikiId, failed: failedPages.length, total: allWikiPages.length }, "resuming");
+	throwIfCancelled(signal);
+	progress(3, "Verifying agent sandbox...");
+	await runSandboxPreflight(generationModel, signal, totals);
+	throwIfCancelled(signal);
 	progress(5, `Resuming ${failedPages.length} failed pages...`);
 
 	updateJobWikiId(job.id, wiki.id);
@@ -637,11 +857,15 @@ export async function handleResumeGeneration(
 		"resuming pages",
 	);
 	const limit = pLimit(effective.parallelPageLimit);
+	// A broken sandbox fails every page identically; once one page proves it,
+	// skip the queued siblings instead of spawning more doomed CLI runs.
+	let sandboxFailed = false;
 
-	await Promise.all(
+	const resumeResults = await Promise.allSettled(
 		pagesToRetry.map(({ page, sectionTitle }) =>
 			limit(async () => {
 				throwIfCancelled(signal);
+				if (sandboxFailed) return;
 
 				const wikiPage = allWikiPages.find((wp) => wp.page_id === page.id);
 				if (!wikiPage) return;
@@ -649,38 +873,51 @@ export async function handleResumeGeneration(
 				updateWikiPage(wikiPage.id, { status: "generating", error_message: null });
 
 				const startTime = Date.now();
+				const pageUsage = createPageUsageTracker(totals);
 				try {
-					const { content, diagrams, usage } = await generatePage({
-						repoName: `${repo.owner}/${repo.name}`,
-						repoUrl: repo.url,
-						defaultBranch: repo.default_branch,
-						repoFiles: repoFilePaths,
-						page,
-						sectionTitle,
-						outline,
-						generationModel,
-						clonePath,
-					});
+					const { content, diagrams, usage } = await withGenerationRetry(
+						page.title,
+						signal,
+						() =>
+							generatePage({
+								repoName: `${repo.owner}/${repo.name}`,
+								repoUrl: repo.url,
+								defaultBranch: repo.default_branch,
+								repoFiles: repoFilePaths,
+								page,
+								sectionTitle,
+								outline,
+								generationModel,
+								clonePath,
+								commitSha: repo.last_commit_sha,
+								signal,
+							}),
+						{ onAttemptUsage: pageUsage.record },
+					);
 
 					const generationTimeMs = Date.now() - startTime;
-					accumulateUsage(totals, usage);
 
 					updateWikiPage(wikiPage.id, {
 						content,
 						diagrams: JSON.stringify(diagrams),
 						status: "completed",
-						prompt_tokens: usage.promptTokens,
-						completion_tokens: usage.completionTokens,
+						prompt_tokens: pageUsage.totals.promptTokens,
+						completion_tokens: pageUsage.totals.completionTokens,
 						model: usage.modelId,
 						generation_time_ms: generationTimeMs,
 					});
 				} catch (error) {
-					const msg = error instanceof Error ? error.message : String(error);
-					log.resume.error({ page: page.title, err: msg }, "page generation failed");
-					updateWikiPage(wikiPage.id, {
-						status: "failed",
-						error_message: msg,
-						generation_time_ms: Date.now() - startTime,
+					recordPageFailure({
+						error,
+						logger: log.resume,
+						action: "generation",
+						pageTitle: page.title,
+						pageDbId: wikiPage.id,
+						startTime,
+						pageUsage,
+						onSandboxFailure: () => {
+							sandboxFailed = true;
+						},
 					});
 				}
 
@@ -690,11 +927,15 @@ export async function handleResumeGeneration(
 			}),
 		),
 	);
+	throwFirstRejected(resumeResults);
 
-	const remainingFailed = getWikiPages(wiki.id).filter((p) => p.status === "failed");
-	if (remainingFailed.length > 0) {
-		log.resume.warn({ remaining: remainingFailed.length }, "pages still failed after resume");
-	}
+	throwIfWikiValidationIssues({
+		wikiId: wiki.id,
+		pages: getWikiPages(wiki.id),
+		outline,
+		totalPages,
+		action: "resume",
+	});
 
 	updateWiki(wiki.id, { status: "completed" });
 	progress(100, "Resume complete!");

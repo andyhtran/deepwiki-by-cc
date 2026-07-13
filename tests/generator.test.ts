@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { sanitizeLeakyHeadings, stripLeadingTitleHeading } from "$lib/server/ai/generator.js";
+import { assertNoAgenticInfrastructureFailure } from "$lib/server/ai/page-validation.js";
 import { calculateCost } from "$lib/server/config.js";
 
 describe("calculateCost", () => {
@@ -166,5 +167,49 @@ describe("sanitizeLeakyHeadings", () => {
 
 	test("handles empty input", () => {
 		expect(sanitizeLeakyHeadings("")).toBe("");
+	});
+});
+
+describe("assertNoAgenticInfrastructureFailure", () => {
+	test("throws on Codex sandbox namespace failures", () => {
+		const content = [
+			"## Unable to Produce a Verified Page",
+			"",
+			"I can't write this from the checkout because commands fail:",
+			"",
+			"```text",
+			"bwrap: No permissions to create a new namespace",
+			"```",
+		].join("\n");
+
+		expect(() => assertNoAgenticInfrastructureFailure(content, "page")).toThrow(
+			"failed to inspect repository",
+		);
+	});
+
+	test("throws when the model reports repository reads are blocked", () => {
+		const content =
+			"The repository files were not readable through the available tools, so this page cannot be verified.";
+
+		expect(() => assertNoAgenticInfrastructureFailure(content, "page")).toThrow(
+			"failed to inspect repository",
+		);
+	});
+
+	test("allows normal generated documentation", () => {
+		const content = "## Runtime Flow\n\nThe server reads repository files during scanning.";
+
+		expect(() => assertNoAgenticInfrastructureFailure(content, "page")).not.toThrow();
+	});
+
+	test("allows normal docs that discuss parser limitations", () => {
+		const content = [
+			"## Manifest Parser",
+			"",
+			"The parser cannot read malformed manifest files and returns a validation error.",
+			"This repository path is part of the documented runtime behavior, not an agent tool failure.",
+		].join("\n");
+
+		expect(() => assertNoAgenticInfrastructureFailure(content, "page")).not.toThrow();
 	});
 });
