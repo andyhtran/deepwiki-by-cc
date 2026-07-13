@@ -2,10 +2,12 @@
 const { data } = $props();
 const { defaults, generationModels } = data;
 const { generationModel: initModel, parallelPageLimit: initLimit } = data.current;
+const { sourceFilesPosition: initSourceFilesPosition } = data.current.display;
 
 let generationModel = $state(initModel);
 let parallelPageLimit = $state(initLimit);
 let displayOwner = $state(data.current.display.showRepoOwner);
+let sourceFilesPosition = $state(initSourceFilesPosition);
 let saving = $state(false);
 let message = $state("");
 let error = $state("");
@@ -41,6 +43,7 @@ async function save() {
 			generationModel,
 			parallelPageLimit,
 			showRepoOwner: displayOwner,
+			sourceFilesPosition,
 		};
 
 		const res = await fetch("/api/settings", {
@@ -68,6 +71,7 @@ function reset() {
 	generationModel = defaults.generationModel;
 	parallelPageLimit = defaults.parallelPageLimit;
 	displayOwner = defaults.display.showRepoOwner;
+	sourceFilesPosition = defaults.display.sourceFilesPosition;
 	error = "";
 }
 </script>
@@ -115,6 +119,12 @@ function reset() {
 			<input type="checkbox" bind:checked={displayOwner} />
 			<span>Show repository owner</span>
 		</label>
+
+		<label class="field-label" for="source-files-position">Relevant source files position</label>
+		<select id="source-files-position" class="model-select" bind:value={sourceFilesPosition}>
+			<option value="bottom">Bottom of page (default)</option>
+			<option value="top">Top of page</option>
+		</select>
 	</div>
 
 	<div class="actions">
@@ -207,6 +217,13 @@ function reset() {
 		gap: 0.5rem;
 		margin-bottom: 0.75rem;
 		color: var(--color-fg-default);
+	}
+
+	.field-label {
+		display: block;
+		font-size: 0.85rem;
+		color: var(--color-fg-default);
+		margin: 1rem 0 0.375rem;
 	}
 
 	.actions {

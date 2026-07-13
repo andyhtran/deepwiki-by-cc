@@ -246,6 +246,73 @@ export function computeSizeStats(pages: readonly EvalPage[]): SizeStats {
 	};
 }
 
+// Line-range citation links the page prompt's citation contract produces
+// after link-policy rewriting: a GitHub blob URL with an #L10 / #L10-L42
+// anchor. Unlinked or unanchored file mentions don't count.
+const LINE_RANGE_CITATION_RE = /\(https:\/\/github\.com\/[^)\s]+#L\d+(?:-L\d+)?\)/g;
+// Wiki-internal cross-links: /owner/repo/N.M-slug paths.
+const WIKI_CROSS_LINK_RE = /\]\(\/[^)\s/]+\/[^)\s/]+\/\d+\.\d+-[^)\s]*\)/g;
+// A markdown table's header separator row — one per table.
+const TABLE_SEPARATOR_RE = /^\s*\|?[\s:|-]*-[\s:|-]*\|[\s:|-]*$/gm;
+const H2_HEADING_RE = /^##(?!#)/gm;
+const SOURCES_LINE_RE = /^\s*(?:\*\*)?Sources?(?:\*\*)?:/gim;
+
+export interface StructureStats {
+	/** Commit-pinned GitHub links with line anchors, across all pages. */
+	lineRangeCitations: number;
+	lineRangeCitationsPerPage: number;
+	/** "Sources:" lines vs H2 sections — how consistently sections are grounded. */
+	sourcesLines: number;
+	h2Sections: number;
+	tables: number;
+	tablesPerPage: number;
+	crossLinks: number;
+	/** Pages whose first non-empty line is prose (the purpose-scope opener), not a heading. */
+	pagesWithOpener: number;
+	completedPages: number;
+}
+
+/**
+ * Deterministic template-conformance metrics for the DeepWiki-style page
+ * structure. Counts are regex-based over raw markdown (fenced code can skew
+ * them slightly), so treat these as trend metrics, not exact truths.
+ */
+export function computeStructureStats(pages: readonly EvalPage[]): StructureStats {
+	let lineRangeCitations = 0;
+	let sourcesLines = 0;
+	let h2Sections = 0;
+	let tables = 0;
+	let crossLinks = 0;
+	let pagesWithOpener = 0;
+	const completed = pages.filter((p) => p.status === "completed" && p.content);
+
+	for (const page of completed) {
+		const content = page.content ?? "";
+		lineRangeCitations += content.match(LINE_RANGE_CITATION_RE)?.length ?? 0;
+		sourcesLines += content.match(SOURCES_LINE_RE)?.length ?? 0;
+		h2Sections += content.match(H2_HEADING_RE)?.length ?? 0;
+		tables += content.match(TABLE_SEPARATOR_RE)?.length ?? 0;
+		crossLinks += content.match(WIKI_CROSS_LINK_RE)?.length ?? 0;
+		const firstLine = content.split("\n").find((line) => line.trim().length > 0);
+		if (firstLine && !firstLine.trim().startsWith("#")) pagesWithOpener++;
+	}
+
+	const perPage = (n: number) =>
+		completed.length === 0 ? 0 : Math.round((n / completed.length) * 100) / 100;
+
+	return {
+		lineRangeCitations,
+		lineRangeCitationsPerPage: perPage(lineRangeCitations),
+		sourcesLines,
+		h2Sections,
+		tables,
+		tablesPerPage: perPage(tables),
+		crossLinks,
+		pagesWithOpener,
+		completedPages: completed.length,
+	};
+}
+
 export interface WikiCorpus {
 	corpus: string;
 	truncated: boolean;

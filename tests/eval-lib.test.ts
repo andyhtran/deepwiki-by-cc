@@ -5,6 +5,7 @@ import {
 	computeCoreFileCoverage,
 	computeMermaidStats,
 	computeSizeStats,
+	computeStructureStats,
 	type EvalPage,
 	extractPathCandidates,
 } from "../evals/lib.js";
@@ -204,5 +205,51 @@ describe("buildWikiCorpus", () => {
 		const { corpus, truncated } = buildWikiCorpus(pages, 100);
 		expect(truncated).toBe(true);
 		expect(corpus).toContain("[wiki content truncated for evaluation]");
+	});
+});
+
+describe("computeStructureStats", () => {
+	test("counts line-range citations, sources lines, tables, and cross-links", () => {
+		const content = [
+			"The worker claims one job at a time and processes it to completion.",
+			"",
+			"## Worker Loop",
+			"",
+			"Concurrency is capped at 1 [worker.ts:14-18](https://github.com/acme/widget/blob/cafe0123/src/worker.ts#L14-L18).",
+			"",
+			"| Property | Type | Description |",
+			"| --- | --- | --- |",
+			"| interval | number | Poll cadence |",
+			"",
+			"Sources: [worker.ts:61-118](https://github.com/acme/widget/blob/cafe0123/src/worker.ts#L61-L118)",
+			"",
+			"## Cancellation",
+			"",
+			"For queue internals see [Job Queue](/acme/widget/3.1-job-queue).",
+			"",
+			"Sources: [jobs.ts:105](https://github.com/acme/widget/blob/cafe0123/src/jobs.ts#L105)",
+		].join("\n");
+
+		const stats = computeStructureStats([page({ content })]);
+		expect(stats.lineRangeCitations).toBe(3);
+		expect(stats.sourcesLines).toBe(2);
+		expect(stats.h2Sections).toBe(2);
+		expect(stats.tables).toBe(1);
+		expect(stats.crossLinks).toBe(1);
+		expect(stats.pagesWithOpener).toBe(1);
+		expect(stats.completedPages).toBe(1);
+	});
+
+	test("a page opening with a heading does not count as having an opener", () => {
+		const stats = computeStructureStats([page({ content: "## Straight Into It\n\nBody." })]);
+		expect(stats.pagesWithOpener).toBe(0);
+	});
+
+	test("ignores failed pages and handles empty input", () => {
+		expect(computeStructureStats([]).completedPages).toBe(0);
+		const stats = computeStructureStats([
+			page({ status: "failed", content: "Sources: [x](https://github.com/a/b/blob/c/x#L1)" }),
+		]);
+		expect(stats.lineRangeCitations).toBe(0);
 	});
 });

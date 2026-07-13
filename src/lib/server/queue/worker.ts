@@ -6,11 +6,19 @@ import {
 	completeJob,
 	completeJobWithTokens,
 	failJob,
+	failJobWithTokens,
 	getJob,
 	updateJobProgress,
+	updateJobTokens,
 } from "../db/jobs.js";
+import { failWikiIfGenerating } from "../db/wikis.js";
 import { log } from "../logger.js";
-import { handleFullGeneration, handleResumeGeneration, handleSync } from "./handlers.js";
+import {
+	createGenerationTotals,
+	handleFullGeneration,
+	handleResumeGeneration,
+	handleSync,
+} from "./handlers.js";
 
 let workerInterval: ReturnType<typeof setInterval> | null = null;
 let processing = false;
@@ -61,25 +69,20 @@ export function startWorker(): void {
 			const progressFn = (progress: number, message: string) => {
 				updateJobProgress(job.id, progress, message);
 			};
+			const totals = createGenerationTotals();
+			const hasUsage = () =>
+				totals.promptTokens > 0 || totals.completionTokens > 0 || totals.cost > 0;
 
 			try {
-				let totals:
-					| {
-							promptTokens: number;
-							completionTokens: number;
-							cost: number;
-					  }
-					| undefined;
-
 				switch (job.type) {
 					case "full-generation":
-						totals = await handleFullGeneration(job, progressFn, abortController.signal);
+						await handleFullGeneration(job, progressFn, abortController.signal, totals);
 						break;
 					case "sync":
-						totals = await handleSync(job, progressFn, abortController.signal);
+						await handleSync(job, progressFn, abortController.signal, totals);
 						break;
 					case "resume-generation":
-						totals = await handleResumeGeneration(job, progressFn, abortController.signal);
+						await handleResumeGeneration(job, progressFn, abortController.signal, totals);
 						break;
 					default:
 						throw new Error(`Unknown job type: ${job.type}`);
@@ -91,7 +94,9 @@ export function startWorker(): void {
 				const current = getJob(job.id);
 				if (current?.status === "cancelled") {
 					log.worker.info({ jobId: job.id }, "job was cancelled during processing");
-				} else if (totals && (totals.promptTokens > 0 || totals.completionTokens > 0)) {
+					if (hasUsage()) updateJobTokens(job.id, totals);
+					if (current.wiki_id) failWikiIfGenerating(current.wiki_id);
+				} else if (hasUsage()) {
 					completeJobWithTokens(job.id, totals);
 				} else {
 					completeJob(job.id);
@@ -103,8 +108,14 @@ export function startWorker(): void {
 				if (current?.status !== "cancelled") {
 					const message = error instanceof Error ? error.message : String(error);
 					log.worker.error({ jobId: job.id, err: error }, "job failed");
-					failJob(job.id, message);
+					if (hasUsage()) failJobWithTokens(job.id, message, totals);
+					else failJob(job.id, message);
+				} else if (hasUsage()) {
+					updateJobTokens(job.id, totals);
 				}
+				// Either way the wiki can't finish this run — leave it resumable
+				// instead of stuck in 'generating'.
+				if (current?.wiki_id) failWikiIfGenerating(current.wiki_id);
 			} finally {
 				activeAborts.delete(job.id);
 			}

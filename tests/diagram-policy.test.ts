@@ -42,18 +42,17 @@ describe("enforceDiagramPolicy", () => {
 		expect(blockCount).toBe(1);
 	});
 
-	test("three distinct valid blocks → keep first 2", () => {
-		const b1 = mermaidBlock("graph TD\n  A --> B");
-		const b2 = mermaidBlock("sequenceDiagram\n  Alice->>Bob: Hi");
-		const b3 = mermaidBlock("classDiagram\n  class Foo");
-		const content = `${b1}\n\n${b2}\n\n${b3}`;
+	test("keeps distinct valid blocks up to the default cap of 5", () => {
+		const blocks = ["A", "B", "C", "D", "E", "F"].map((label) =>
+			mermaidBlock(`graph TD\n  ${label} --> Sink${label}`),
+		);
+		const content = blocks.join("\n\n");
 		const result = enforceDiagramPolicy(content);
 		const blockCount = (result.content.match(/```mermaid/g) || []).length;
-		expect(blockCount).toBe(2);
-		expect(result.content).toContain("graph TD");
-		expect(result.content).toContain("sequenceDiagram");
-		expect(result.content).not.toContain("classDiagram");
-		expect(result.diagrams.length).toBe(2);
+		expect(blockCount).toBe(5);
+		expect(result.content).toContain("E --> SinkE");
+		expect(result.content).not.toContain("F --> SinkF");
+		expect(result.diagrams.length).toBe(5);
 	});
 
 	test("maxDiagrams override parameter works", () => {
@@ -77,14 +76,27 @@ describe("enforceDiagramPolicy", () => {
 		expect(result.content).toContain("## Next Section");
 	});
 
-	test("invalid mermaid block types are excluded from diagrams but stay in content", () => {
+	test("invalid mermaid block types are downgraded to text fences", () => {
 		const valid = mermaidBlock("graph TD\n  A --> B");
 		const invalid = mermaidBlock("notAMermaidType\n  A --> B");
 		const content = `${valid}\n\n${invalid}`;
 		const result = enforceDiagramPolicy(content);
 		expect(result.content).toContain("notAMermaidType");
+		expect(result.content).toContain("```text");
 		expect(result.diagrams.length).toBe(1);
 		expect(result.diagrams[0]).toContain("graph TD");
+	});
+
+	test("sanitizes angle-bracket placeholders in kept diagrams", () => {
+		const block = mermaidBlock(
+			'graph TD\n  runner["run"] --> out["output/<kind>/<timestamp>/<prompt>.<format>"]',
+		);
+
+		const result = enforceDiagramPolicy(block);
+
+		expect(result.content).not.toContain("<kind>");
+		expect(result.content).toContain("output/{kind}/{timestamp}/{prompt}.{format}");
+		expect(result.diagrams[0]).toContain("output/{kind}/{timestamp}/{prompt}.{format}");
 	});
 });
 
@@ -111,7 +123,7 @@ describe("normalizeMermaidSignature", () => {
 describe("fence-aware block detection", () => {
 	test("quoted mermaid fences inside code blocks are not treated as diagrams", () => {
 		// A page documenting mermaid handling: quoted example inside a
-		// quadruple fence, plus three real diagrams (one over the cap).
+		// quadruple fence, plus three real diagrams.
 		const quoted = [
 			"The viewer splits on mermaid fences, for example:",
 			"",
@@ -127,11 +139,11 @@ describe("fence-aware block detection", () => {
 		const content = `${quoted}\n\n${real("A")}\n\n${real("B")}\n\n${real("C")}`;
 
 		const result = enforceDiagramPolicy(content);
-		// The quoted example is untouched even though the cap removed a real block.
+		// The quoted example is untouched and never counted as a real diagram.
 		expect(result.content).toContain("Quoted --> Example");
 		expect(result.content).toContain("````md");
-		expect(result.diagrams).toHaveLength(2);
-		expect(result.content).not.toContain("C --> SinkC");
+		expect(result.diagrams).toHaveLength(3);
+		expect(result.content).toContain("C --> SinkC");
 	});
 
 	test("inline code span mentions of mermaid fences are ignored", () => {

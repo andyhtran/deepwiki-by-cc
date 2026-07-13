@@ -6,6 +6,23 @@ services:
       - data:/home/deepwiki/app/data
       - claude-config:/home/deepwiki/.claude
       - codex-config:/home/deepwiki/.codex
+    # Codex's read-only command sandbox uses bwrap, which needs unprivileged
+    # user namespaces plus in-namespace mount syscalls. Docker's default
+    # profile blocks those, so this is the default profile (moby v28.3.3, the
+    # last JSON release) with only the syscalls bwrap actually uses allowed;
+    # everything else stays filtered.
+    # no-new-privileges is safe here: nothing in the image is setuid (the
+    # container already runs as the unprivileged deepwiki user and bwrap is
+    # the userns-based build, not the setuid one).
+    security_opt:
+      - seccomp=./docker/seccomp-bwrap.json
+      - no-new-privileges=true
+    # The app needs no capabilities: it binds a high port as a non-root user,
+    # and userns creation grants bwrap its in-namespace caps regardless of
+    # the container bounding set. Dropping all shrinks the blast radius if
+    # container root is ever reached.
+    cap_drop:
+      - ALL
     env_file:
       - .env.docker
     restart: unless-stopped

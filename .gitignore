@@ -4,6 +4,7 @@ build/
 .env
 .env.*
 data/
+.e2e-data/
 *.db
 *.db-wal
 *.db-shm

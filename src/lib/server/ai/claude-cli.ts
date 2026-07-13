@@ -1,5 +1,7 @@
 import { type ChildProcess, execSync, spawn as nodeSpawn } from "node:child_process";
 import { log } from "../logger.js";
+import { sleep } from "./sleep.js";
+import { markCliTransportError } from "./transport-error.js";
 
 // Track active claude child processes so they can be killed on cancellation.
 const activeProcesses = new Set<ChildProcess>();
@@ -27,6 +29,8 @@ interface ClaudeCliOptions {
 	tools?: readonly string[];
 	/** Spend cap for one invocation (only honored in print mode). */
 	maxBudgetUsd?: number;
+	/** Job cancellation signal — stops the retry loop from respawning after a kill. */
+	signal?: AbortSignal;
 }
 
 interface ClaudeCliResult {
@@ -79,10 +83,6 @@ function totalInputTokens(usage: {
 	);
 }
 
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function checkClaudeInstalled(): void {
 	try {
 		execSync("claude --version", { timeout: 5000, stdio: "pipe" });
@@ -99,6 +99,9 @@ export async function invokeClaudeCli(
 	options: ClaudeCliOptions,
 	maxRetries = 3,
 ): Promise<ClaudeCliResult> {
+	if (options.signal?.aborted) {
+		throw markCliTransportError(new Error("Claude CLI aborted before start"));
+	}
 	if (!_checked) {
 		checkClaudeInstalled();
 		_checked = true;
@@ -107,10 +110,18 @@ export async function invokeClaudeCli(
 	let lastError: Error | null = null;
 
 	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		if (options.signal?.aborted) {
+			throw markCliTransportError(lastError ?? new Error("Claude CLI aborted before start"));
+		}
 		try {
 			return await spawnClaude(options);
 		} catch (error: unknown) {
 			lastError = error instanceof Error ? error : new Error(String(error));
+
+			// Cancellation kills the in-flight process, which surfaces here as a
+			// retryable SIGTERM/"exit code" error. Without this guard the driver
+			// would respawn a fresh CLI after the job was already cancelled.
+			if (options.signal?.aborted) throw markCliTransportError(lastError);
 
 			const isRetryable =
 				lastError.message.includes("rate limit") ||
@@ -129,7 +140,7 @@ export async function invokeClaudeCli(
 					},
 					"retrying",
 				);
-				await sleep(delay);
+				await sleep(delay, options.signal);
 				continue;
 			}
 
@@ -143,14 +154,11 @@ export async function invokeClaudeCli(
 async function spawnClaude(options: ClaudeCliOptions): Promise<ClaudeCliResult> {
 	const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
 
-	const args = [
-		"-p",
-		options.prompt,
-		"--output-format",
-		"stream-json",
-		"--verbose",
-		"--no-session-persistence",
-	];
+	// No prompt argument after -p: print mode then reads the prompt from
+	// stdin, which avoids E2BIG (argument list too long) for prompts larger
+	// than the OS per-argument limit (~128KB on Linux). Same pattern as the
+	// Codex driver.
+	const args = ["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
 
 	if (options.tools && options.tools.length > 0) {
 		// --tools removes everything else from the tool set (hard boundary);
@@ -189,15 +197,22 @@ async function spawnClaude(options: ClaudeCliOptions): Promise<ClaudeCliResult> 
 
 	return new Promise<ClaudeCliResult>((resolve, reject) => {
 		const proc = nodeSpawn("claude", args, {
-			stdio: ["ignore", "pipe", "pipe"],
+			stdio: ["pipe", "pipe", "pipe"],
 			env,
 			cwd: options.cwd,
 		});
+		// EPIPE fires when the process exits before draining stdin; the close
+		// handler reports the real failure, so the write error is noise.
+		proc.stdin?.on("error", () => {});
+		proc.stdin?.end(options.prompt);
 		activeProcesses.add(proc);
+		const abortProcess = () => proc.kill();
+		options.signal?.addEventListener("abort", abortProcess, { once: true });
+		if (options.signal?.aborted) abortProcess();
 
 		const timeoutId = setTimeout(() => {
 			proc.kill();
-			reject(new Error("Claude CLI timed out"));
+			reject(markCliTransportError(new Error("Claude CLI timed out")));
 		}, timeoutMs);
 
 		let textParts: string[] = [];
@@ -266,29 +281,37 @@ async function spawnClaude(options: ClaudeCliOptions): Promise<ClaudeCliResult> 
 
 		proc.on("error", (err) => {
 			clearTimeout(timeoutId);
+			options.signal?.removeEventListener("abort", abortProcess);
 			activeProcesses.delete(proc);
-			reject(new Error(`Failed to spawn Claude CLI: ${err.message}`));
+			reject(markCliTransportError(new Error(`Failed to spawn Claude CLI: ${err.message}`)));
 		});
 
 		proc.on("close", (exitCode) => {
 			clearTimeout(timeoutId);
+			options.signal?.removeEventListener("abort", abortProcess);
 			activeProcesses.delete(proc);
 			const stderr = Buffer.concat(stderrChunks).toString();
 
 			if (exitCode !== 0) {
 				reject(
-					new Error(
-						`Claude CLI exit code ${exitCode}: ${stderr || errorResult || "unknown error"}`,
+					markCliTransportError(
+						new Error(
+							`Claude CLI exit code ${exitCode}: ${stderr || errorResult || "unknown error"}`,
+						),
 					),
 				);
 				return;
 			}
 
 			if (isError) {
-				reject(new Error(`Claude CLI error: ${errorResult || "unknown error"}`));
+				reject(
+					markCliTransportError(new Error(`Claude CLI error: ${errorResult || "unknown error"}`)),
+				);
 				return;
 			}
 
+			// Not transport-tagged: an empty response is a model-output failure,
+			// which a fresh outer attempt often clears.
 			const text = textParts.join("");
 			if (!text && !structuredOutput) {
 				reject(new Error("Claude CLI returned empty response"));

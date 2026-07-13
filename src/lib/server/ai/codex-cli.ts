@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { log } from "../logger.js";
+import { sleep } from "./sleep.js";
+import { markCliTransportError } from "./transport-error.js";
 
 // Track active codex child processes so they can be killed on cancellation.
 const activeProcesses = new Set<ChildProcess>();
@@ -27,6 +29,8 @@ interface CodexCliOptions {
 	 * restriction flags, so the sandbox is the guardrail.
 	 */
 	cwd?: string;
+	/** Job cancellation signal — stops the retry loop from respawning after a kill. */
+	signal?: AbortSignal;
 }
 
 // No costUsd here: the Codex CLI reports token usage but not cost, so callers
@@ -46,6 +50,8 @@ interface CodexJsonEvent {
 	item?: {
 		type?: string;
 		text?: string;
+		exit_code?: number | null;
+		aggregated_output?: string;
 	};
 	usage?: {
 		input_tokens?: number;
@@ -58,17 +64,36 @@ interface CodexJsonEvent {
 	};
 }
 
-interface CodexStreamState {
+export interface CodexStreamState {
 	agentMessages: string[];
 	inputTokens?: number;
 	outputTokens?: number;
 	cachedInputTokens?: number;
 	isError: boolean;
 	errorMessage?: string;
+	/** Set when a command_execution event proves the read-only sandbox itself is broken. */
+	sandboxFailure?: string;
 }
 
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Runtime-environment signatures in sandboxed command output. These mean the
+ * host blocks the namespace setup Codex's bwrap sandbox needs (e.g. Docker's
+ * default seccomp profile), so every file read will fail — the run cannot
+ * produce grounded content and retrying cannot help.
+ */
+const SANDBOX_FAILURE_OUTPUT_RE =
+	/bwrap: (?:No permissions to creat|Creating new namespace failed|Can't create)|clone\(\.\.\., CLONE_NEWUSER\)|unshare\(CLONE_NEWUSER\)/i;
+
+/** Raised when the sandbox runtime is broken — a permanent environment error, never retried. */
+export class CodexSandboxError extends Error {
+	constructor(detail: string) {
+		super(
+			`Codex sandbox cannot run commands in this environment: ${detail}. ` +
+				"Sandboxed reads need unprivileged user namespaces — check the Docker seccomp profile " +
+				"(docker/seccomp-bwrap.json).",
+		);
+		this.name = "CodexSandboxError";
+	}
 }
 
 function checkCodexInstalled(): void {
@@ -170,7 +195,7 @@ export function parseSchemaOutputFromMessages(agentMessages: string[]): unknown 
 	throw new Error(lastParseError?.message || "No JSON object found in Codex response");
 }
 
-function consumeCodexEventLine(line: string, state: CodexStreamState): void {
+export function consumeCodexEventLine(line: string, state: CodexStreamState): void {
 	const trimmed = line.trim();
 	if (!trimmed) return;
 
@@ -183,6 +208,19 @@ function consumeCodexEventLine(line: string, state: CodexStreamState): void {
 
 	if (event.type === "item.completed" && event.item?.type === "agent_message" && event.item.text) {
 		state.agentMessages.push(event.item.text);
+	}
+
+	// Sandbox breakage is visible in the tool event stream long before the
+	// model finishes writing prose about it — detect it structurally here.
+	if (
+		event.type === "item.completed" &&
+		event.item?.type === "command_execution" &&
+		typeof event.item.exit_code === "number" &&
+		event.item.exit_code !== 0 &&
+		event.item.aggregated_output &&
+		SANDBOX_FAILURE_OUTPUT_RE.test(event.item.aggregated_output)
+	) {
+		state.sandboxFailure = event.item.aggregated_output.replace(/\s+/g, " ").trim().slice(0, 200);
 	}
 
 	if (event.type === "turn.completed" && event.usage) {
@@ -221,6 +259,9 @@ export async function invokeCodexCli(
 	options: CodexCliOptions,
 	maxRetries = 3,
 ): Promise<CodexCliResult> {
+	if (options.signal?.aborted) {
+		throw markCliTransportError(new Error("Codex CLI aborted before start"));
+	}
 	if (!_checked) {
 		checkCodexInstalled();
 		_checked = true;
@@ -229,10 +270,25 @@ export async function invokeCodexCli(
 	let lastError: Error | null = null;
 
 	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		if (options.signal?.aborted) {
+			throw markCliTransportError(lastError ?? new Error("Codex CLI aborted before start"));
+		}
 		try {
 			return await spawnCodex(options);
 		} catch (error: unknown) {
 			lastError = error instanceof Error ? error : new Error(String(error));
+
+			// Environment errors are permanent for this process — retrying only
+			// burns tokens on runs that cannot read the repo. Not transport-tagged:
+			// the retry layer handles this class by its own type.
+			if (lastError instanceof CodexSandboxError) {
+				throw lastError;
+			}
+
+			// Cancellation kills the in-flight process, which surfaces here as a
+			// retryable "exit code"/SIGTERM error. Without this guard the driver
+			// would respawn a fresh CLI after the job was already cancelled.
+			if (options.signal?.aborted) throw markCliTransportError(lastError);
 
 			if (attempt < maxRetries && isRetryableError(lastError.message)) {
 				const delay = 2 ** attempt * 2000;
@@ -246,7 +302,7 @@ export async function invokeCodexCli(
 					},
 					"retrying",
 				);
-				await sleep(delay);
+				await sleep(delay, options.signal);
 				continue;
 			}
 
@@ -313,6 +369,9 @@ async function spawnCodex(options: CodexCliOptions): Promise<CodexCliResult> {
 			cwd: options.cwd,
 		});
 		activeProcesses.add(proc);
+		const abortProcess = () => proc.kill();
+		options.signal?.addEventListener("abort", abortProcess, { once: true });
+		if (options.signal?.aborted) abortProcess();
 
 		// Feed the prompt via stdin so we don't hit ARG_MAX limits.
 		proc.stdin.end(prompt);
@@ -320,7 +379,7 @@ async function spawnCodex(options: CodexCliOptions): Promise<CodexCliResult> {
 		const timeoutId = setTimeout(() => {
 			proc.kill();
 			cleanup();
-			reject(new Error("Codex CLI timed out"));
+			reject(markCliTransportError(new Error("Codex CLI timed out")));
 		}, timeoutMs);
 
 		const streamState: CodexStreamState = {
@@ -338,6 +397,16 @@ async function spawnCodex(options: CodexCliOptions): Promise<CodexCliResult> {
 			for (const line of lines) {
 				consumeCodexEventLine(line, streamState);
 			}
+
+			// Fail fast: a broken sandbox fails every subsequent command, so the
+			// agent can only hallucinate from here. Reject settles the promise
+			// first, so the kill-triggered close handler's reject is a no-op.
+			if (streamState.sandboxFailure) {
+				clearTimeout(timeoutId);
+				cleanup();
+				reject(new CodexSandboxError(streamState.sandboxFailure));
+				proc.kill();
+			}
 		});
 
 		proc.stderr.on("data", (chunk: Buffer) => {
@@ -346,13 +415,15 @@ async function spawnCodex(options: CodexCliOptions): Promise<CodexCliResult> {
 
 		proc.on("error", (err) => {
 			clearTimeout(timeoutId);
+			options.signal?.removeEventListener("abort", abortProcess);
 			activeProcesses.delete(proc);
 			cleanup();
-			reject(new Error(`Failed to spawn Codex CLI: ${err.message}`));
+			reject(markCliTransportError(new Error(`Failed to spawn Codex CLI: ${err.message}`)));
 		});
 
 		proc.on("close", (exitCode) => {
 			clearTimeout(timeoutId);
+			options.signal?.removeEventListener("abort", abortProcess);
 			activeProcesses.delete(proc);
 			const stderr = Buffer.concat(stderrChunks).toString().trim();
 			if (buffer.trim()) {
@@ -361,20 +432,33 @@ async function spawnCodex(options: CodexCliOptions): Promise<CodexCliResult> {
 			}
 			cleanup();
 
+			if (streamState.sandboxFailure) {
+				reject(new CodexSandboxError(streamState.sandboxFailure));
+				return;
+			}
+
 			if (exitCode !== 0) {
 				reject(
-					new Error(
-						`Codex CLI exit code ${exitCode}: ${stderr || streamState.errorMessage || "unknown error"}`,
+					markCliTransportError(
+						new Error(
+							`Codex CLI exit code ${exitCode}: ${stderr || streamState.errorMessage || "unknown error"}`,
+						),
 					),
 				);
 				return;
 			}
 
 			if (streamState.isError) {
-				reject(new Error(`Codex CLI error: ${streamState.errorMessage || "unknown error"}`));
+				reject(
+					markCliTransportError(
+						new Error(`Codex CLI error: ${streamState.errorMessage || "unknown error"}`),
+					),
+				);
 				return;
 			}
 
+			// Not transport-tagged: an empty or schema-invalid final message is a
+			// model-output failure, which a fresh outer attempt often clears.
 			const text = selectFinalAgentMessage(streamState.agentMessages);
 			if (!text) {
 				reject(new Error("Codex CLI returned empty response"));

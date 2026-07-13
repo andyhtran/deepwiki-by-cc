@@ -3,6 +3,8 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import type Database from "better-sqlite3";
 import { config } from "../config.js";
+import { log } from "../logger.js";
+import { backfillPageValidation } from "./validation-backfill.js";
 
 let _db: Database.Database | null = null;
 
@@ -100,4 +102,31 @@ function runMigrations(db: Database.Database): void {
 		// than leaving them as free-list slack. One-time cost at startup.
 		db.exec("VACUUM");
 	}
+
+	// Keyed one-shot data migrations. Earlier migrations detect their own
+	// applied-state from the schema; content migrations can't, so they record
+	// themselves here instead.
+	db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+		key TEXT PRIMARY KEY,
+		applied_at TEXT DEFAULT (datetime('now'))
+	)`);
+
+	applyOnce(db, "2026-07-08-validation-backfill", () => {
+		const { pagesFlagged, wikisFlagged } = backfillPageValidation(db);
+		if (pagesFlagged > 0 || wikisFlagged > 0) {
+			log.startup.warn(
+				{ pagesFlagged, wikisFlagged },
+				"validation backfill flagged legacy pages; affected wikis are resumable",
+			);
+		}
+	});
+}
+
+function applyOnce(db: Database.Database, key: string, migrate: () => void): void {
+	const applied = db.prepare("SELECT 1 FROM schema_migrations WHERE key = ?").get(key);
+	if (applied) return;
+	db.transaction(() => {
+		migrate();
+		db.prepare("INSERT INTO schema_migrations (key) VALUES (?)").run(key);
+	})();
 }

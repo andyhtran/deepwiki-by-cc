@@ -1,3 +1,5 @@
+import { findRepoFileSuffix } from "../../repo-files.js";
+
 // Post-processing for generated wiki markdown. Models occasionally emit file
 // references as absolute filesystem paths (e.g. an inherited container working
 // directory prepended to a real repo-relative path) instead of plain
@@ -14,10 +16,19 @@ const ABSOLUTE_PATH_LINK_RE = /(!?)\[([^\]]*)\]\((\/(?!\/)[^)\s]+)\)/g;
 export interface LinkPolicyContext {
 	repoUrl?: string | null;
 	defaultBranch?: string | null;
+	/**
+	 * Commit the wiki content was generated from. When set, file links pin to
+	 * it instead of the branch, so line-range citations stay accurate as the
+	 * branch moves.
+	 */
+	commitSha?: string | null;
 	// Full list of repo-relative file paths. Used to identify which suffix of
 	// an absolute-path link is the real file reference.
 	repoFiles?: readonly string[];
 }
+
+// GitHub line anchors: #L10 or #L10-L42.
+const LINE_FRAGMENT_RE = /^L\d+(?:-L\d+)?$/i;
 
 interface GitHubRepoRef {
 	owner: string;
@@ -34,22 +45,6 @@ function parseGitHubRepoUrl(url: string): GitHubRepoRef | null {
 	return { owner: match[1], name: match[2] };
 }
 
-// Given an absolute-looking path like `/foo/bar/src/util.ts` and the set of
-// known repo files, return the longest suffix of the path that exactly
-// matches a repo file (here: `src/util.ts`). Returns null when no suffix
-// matches, which means the link is probably a legitimate root-relative URL
-// (e.g. `/etc/hosts`, `/docs/section`) and should be left untouched.
-function findRepoFileSuffix(absolutePath: string, fileSet: Set<string>): string | null {
-	const trimmed = absolutePath.replace(/^\/+/, "");
-	if (!trimmed) return null;
-	const parts = trimmed.split("/");
-	for (let i = 0; i < parts.length; i++) {
-		const suffix = parts.slice(i).join("/");
-		if (fileSet.has(suffix)) return suffix;
-	}
-	return null;
-}
-
 export function enforceLinkPolicy(content: string, context: LinkPolicyContext = {}): string {
 	const fileSet = new Set(context.repoFiles ?? []);
 	// Without a file list we can't tell a hallucinated path from a legitimate
@@ -61,21 +56,32 @@ export function enforceLinkPolicy(content: string, context: LinkPolicyContext = 
 	// the alternative is emitting a broken URL with an empty branch segment.
 	const branch =
 		context.defaultBranch && context.defaultBranch.length > 0 ? context.defaultBranch : "main";
+	const ref = context.commitSha && context.commitSha.length > 0 ? context.commitSha : branch;
 
 	return content.replace(
 		ABSOLUTE_PATH_LINK_RE,
 		(match, bang: string, label: string, href: string) => {
-			const suffix = findRepoFileSuffix(href, fileSet);
+			// Line-range citations carry a #L10-L42 fragment; split it off before
+			// suffix matching and re-attach it to the rewritten URL.
+			const hashIndex = href.indexOf("#");
+			const path = hashIndex === -1 ? href : href.slice(0, hashIndex);
+			const fragment = hashIndex === -1 ? "" : href.slice(hashIndex + 1);
+
+			const suffix = findRepoFileSuffix(path, fileSet);
 			if (!suffix) return match;
 
 			if (github) {
-				const url = `https://github.com/${github.owner}/${github.name}/blob/${branch}/${suffix}`;
+				const anchor = fragment ? `#${fragment}` : "";
+				const url = `https://github.com/${github.owner}/${github.name}/blob/${ref}/${suffix}${anchor}`;
 				return `${bang}[${label}](${url})`;
 			}
 
 			// No GitHub URL available — drop the link and render the repo path
-			// as inline code so readers still see which file is meant.
-			return `\`${suffix}\``;
+			// as inline code so readers still see which file (and lines) is meant.
+			const lineSuffix = LINE_FRAGMENT_RE.test(fragment)
+				? `:${fragment.replace(/^L/i, "").replace(/-L/i, "-")}`
+				: "";
+			return `\`${suffix}${lineSuffix}\``;
 		},
 	);
 }
